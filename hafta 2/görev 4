@@ -1,0 +1,163 @@
+%%writefile histogram_parallel.cpp
+#include <iostream>
+#include <vector>
+#include <thread>
+#include <chrono>
+#include <iomanip>
+#include <opencv2/opencv.hpp>
+
+// Her parçanın çalışma sonucunu tutan yapı
+struct SliceResult {
+    int slice_id;
+    int start_row;
+    int end_row;
+    double duration_ms;
+    std::vector<int> hist; // 0-255 parlaklık frekansları
+};
+
+// Her iş parçacığının çalıştırdığı fonksiyon
+void computeHistogramSlice(const cv::Mat& gray_img, int start_row, int end_row, int slice_id, SliceResult& result) {
+    auto start_time = std::chrono::high_resolution_clock::now();
+
+    result.slice_id = slice_id;
+    result.start_row = start_row;
+    result.end_row = end_row;
+    result.hist.assign(256, 0);
+
+    // İlgili satır aralığındaki pikselleri tara ve parlaklık frekansını artır
+    for (int r = start_row; r < end_row; ++r) {
+        const uchar* row_ptr = gray_img.ptr<uchar>(r);
+        for (int c = 0; c < gray_img.cols; ++c) {
+            result.hist[row_ptr[c]]++;
+        }
+    }
+
+    auto end_time = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> elapsed = end_time - start_time;
+    result.duration_ms = elapsed.count();
+}
+
+int main(int argc, char** argv) {
+    std::string path = (argc > 1) ? argv[1] : "output.jpg";
+
+    // 1. Resmi yükle ve gri tonlamaya çevir (0-255 parlaklık için)
+    cv::Mat img = cv::imread(path);
+    if (img.empty()) {
+        std::cerr << "Hata: Görsel bulunamadı! Yol: " << path << std::endl;
+        return -1;
+    }
+
+    cv::Mat gray;
+    cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+
+    const int num_parts = 4; // 4 parçaya böl
+    std::cout << "==========================================================" << std::endl;
+    std::cout << "Görsel Boyutu       : " << gray.cols << " x " << gray.rows << " piksel" << std::endl;
+    std::cout << "Toplam Piksel Sayısı: " << gray.cols * gray.rows << std::endl;
+    std::cout << "Parça / Thread Sayısı: " << num_parts << std::endl;
+    std::cout << "==========================================================" << std::endl;
+
+    std::vector<SliceResult> results(num_parts);
+    std::vector<std::thread> workers;
+    workers.reserve(num_parts);
+
+    int rows_per_part = gray.rows / num_parts;
+
+    // 2. Parçalara böl ve paralel olarak hesaplat
+    auto total_parallel_start = std::chrono::high_resolution_clock::now();
+
+    for (int i = 0; i < num_parts; ++i) {
+        int start_row = i * rows_per_part;
+        int end_row = (i == num_parts - 1) ? gray.rows : (i + 1) * rows_per_part;
+
+        workers.emplace_back(computeHistogramSlice, std::cref(gray), start_row, end_row, i + 1, std::ref(results[i]));
+    }
+
+    for (auto& t : workers) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+
+    auto total_parallel_end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> total_parallel_time = total_parallel_end - total_parallel_start;
+
+    // 3. Her parçanın süresini ve işlenen piksel sayısını yazdır
+    std::cout << "\n--- HER BİR PARÇANIN HESAPLAMA SÜRELERİ ---" << std::endl;
+    for (int i = 0; i < num_parts; ++i) {
+        int total_pixels_slice = (results[i].end_row - results[i].start_row) * gray.cols;
+        std::cout << "Parça " << results[i].slice_id << " (Satırlar " 
+                  << std::setw(4) << results[i].start_row << " - " 
+                  << std::setw(4) << results[i].end_row << ") -> "
+                  << "Piksel: " << std::setw(7) << total_pixels_slice << " | "
+                  << "Süre: " << std::fixed << std::setprecision(4) << results[i].duration_ms << " ms" << std::endl;
+    }
+    std::cout << "Tüm Parçaların Paralel Toplam Bitiş Süresi: " 
+              << total_parallel_time.count() << " ms" << std::endl;
+
+    // 4. Parçalardan gelen histogramları birleştir
+    std::vector<int> final_histogram(256, 0);
+    for (int i = 0; i < num_parts; ++i) {
+        for (int b = 0; b < 256; ++b) {
+            final_histogram[b] += results[i].hist[b];
+        }
+    }
+
+    // 5. Birleştirilmiş sonuçları özetle (Sıfır olmayan veya en yoğun değerler)
+    std::cout << "\n--- BİRLEŞTİRİLMİŞ PARLAKLIK DEĞERLERİ (Örnek Değerler) ---" << std::endl;
+    int dominant_brightness = 0;
+    int max_count = 0;
+    for (int b = 0; b < 256; ++b) {
+        if (final_histogram[b] > max_count) {
+            max_count = final_histogram[b];
+            dominant_brightness = b;
+        }
+    }
+
+    std::cout << "En Baskın Parlaklık Değeri : " << dominant_brightness 
+              << " (" << max_count << " adet piksel)" << std::endl;
+
+    // Siyah (0-15) ve Beyaz (240-255) civarındaki piksel yoğunlukları
+    int dark_pixels = 0, bright_pixels = 0;
+    for (int b = 0; b < 30; ++b) dark_pixels += final_histogram[b];
+    for (int b = 225; b < 256; ++b) bright_pixels += final_histogram[b];
+
+    std::cout << "Koyu Tonlar (0 - 30)       : " << dark_pixels << " adet piksel" << std::endl;
+    std::cout << "Açık Tonlar (225 - 255)    : " << bright_pixels << " adet piksel" << std::endl;
+    std::cout << "==========================================================" << std::endl;
+
+    return 0;
+}
+
+
+Görsel Boyutu       : 1600 x 1066 piksel
+Toplam Piksel Sayısı: 1705600
+Parça / Thread Sayısı: 4
+==========================================================
+
+--- HER BİR PARÇANIN HESAPLAMA SÜRELERİ ---
+Parça 1 (Satırlar    0 -  266) -> Piksel:  425600 | Süre: 0.7039 ms
+Parça 2 (Satırlar  266 -  532) -> Piksel:  425600 | Süre: 0.7277 ms
+Parça 3 (Satırlar  532 -  798) -> Piksel:  425600 | Süre: 0.6621 ms
+Parça 4 (Satırlar  798 - 1066) -> Piksel:  428800 | Süre: 0.7232 ms
+Tüm Parçaların Paralel Toplam Bitiş Süresi: 3.3666 ms
+
+--- BİRLEŞTİRİLMİŞ PARLAKLIK DEĞERLERİ (Örnek Değerler) ---
+En Baskın Parlaklık Değeri : 255 (397042 adet piksel)
+Koyu Tonlar (0 - 30)       : 805681 adet piksel
+Açık Tonlar (225 - 255)    : 774278 adet piksel
+
+
+0.75I+20
+
+Görsel Boyutu       : 1600 x 1066
+Uygulanan Formül    : Yeni_Piksel = Piksel * 0.75 + 20
+Parça Sayısı        : 4
+==========================================================
+
+--- HER BİR PARÇANIN DÖNÜŞÜM SÜRELERİ ---
+Parça 1 Süresi: 12.6329 ms
+Parça 2 Süresi: 10.1685 ms
+Parça 3 Süresi: 8.4568 ms
+Parça 4 Süresi: 7.9852 ms
+Toplam Paralel İşlem Süresi: 13.2530 ms
