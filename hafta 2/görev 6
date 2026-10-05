@@ -1,0 +1,17 @@
+
+Sadece gpu
+==========================================================
+1 Cekirdek Ort. Sure: 893.467 ms | Standart Sapma: 385.298 ms
+4 Cekirdek Ort. Sure: 488.758 ms | Standart Sapma: 15.9815 ms
+Hizlanma (Speedup) : 1.82804x
+==========================================================
+Sadece cpu
+==========================================================
+1 Cekirdek Ort. Sure: 329.919 ms | Standart Sapma: 36.3213 ms
+4 Cekirdek Ort. Sure: 311.648 ms | Standart Sapma: 4.80127 ms
+Hizlanma (Speedup) : 1.05863x
+==========================================================
+
+Gpuda yapılan hesaplamalar cpudakilere göre daha yavaş olmakla beraber standart sapması daha fazladır yani tutarlı hesaplar ve sonuçlar için cpu kullanmak daha mantıklıdır fakat gpu birim iş başına cpudan daha az maliyet gerektirir.
+
+Ayrıca cpu yapısı için standart c++/python kodları yeterli olup ek optimizasyon maliyeti düşükken gpu için CUDA, bellek transferi ve mimari optimizasyon uzmanlığı gerektirir. 
