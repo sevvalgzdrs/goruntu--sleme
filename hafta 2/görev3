@@ -1,0 +1,106 @@
+%%writefile parallel_4cores.cpp
+#include <iostream>
+#include <vector>
+#include <thread>
+#include <chrono>
+#include <opencv2/opencv.hpp>
+
+// Her bir iş parçacığının (thread/çekirdek) işleyeceği dilim
+void processSlice(const cv::Mat& src, cv::Mat& dst, int start_row, int end_row) {
+    cv::Rect slice_roi(0, start_row, src.cols, end_row - start_row);
+    cv::Mat src_slice = src(slice_roi);
+    cv::Mat dst_slice = dst(slice_roi);
+
+    // Filtreleme işlemi (21x21 Gaussian Blur)
+    cv::GaussianBlur(src_slice, dst_slice, cv::Size(21, 21), 0);
+}
+
+int main(int argc, char** argv) {
+    std::string path = (argc > 1) ? argv[1] : "output.jpg";
+
+    cv::Mat img = cv::imread(path);
+    if (img.empty()) {
+        std::cerr << "Hata: Görsel bulunamadı! Dosya yolu: " << path << std::endl;
+        return -1;
+    }
+
+    // Doğrudan 4 çekirdek ve 4 parça tanımlanıyor
+    const unsigned int n_threads = 4;
+
+    std::cout << "========================================" << std::endl;
+    std::cout << "Görsel Boyutu         : " << img.cols << " x " << img.rows << std::endl;
+    std::cout << "Çalıştırılan Çekirdek : " << n_threads << std::endl;
+    std::cout << "Bölünen Parça Sayısı  : " << n_threads << std::endl;
+    std::cout << "========================================" << std::endl;
+
+    // ---------------------------------------------------------
+    // TEST 1: Tek Çekirdek (Tek Thread) Süre Ölçümü
+    // ---------------------------------------------------------
+    cv::Mat single_dst = cv::Mat::zeros(img.size(), img.type());
+    auto start_seq = std::chrono::high_resolution_clock::now();
+
+    processSlice(img, single_dst, 0, img.rows);
+
+    auto end_seq = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> seq_duration = end_seq - start_seq;
+    std::cout << "[1 Çekirdek] Geçen Süre   : " << seq_duration.count() << " ms" << std::endl;
+
+    // ---------------------------------------------------------
+    // TEST 2: 4 Çekirdek / 4 Parça Paralel Süre Ölçümü
+    // ---------------------------------------------------------
+    cv::Mat parallel_dst = cv::Mat::zeros(img.size(), img.type());
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads);
+
+    int rows_per_part = img.rows / n_threads;
+
+    auto start_par = std::chrono::high_resolution_clock::now();
+
+    for (unsigned int i = 0; i < n_threads; ++i) {
+        int start_row = i * rows_per_part;
+        // Son dilim kalan satır artıklarını kapsar
+        int end_row = (i == n_threads - 1) ? img.rows : (i + 1) * rows_per_part;
+
+        workers.emplace_back(processSlice, std::cref(img), std::ref(parallel_dst), start_row, end_row);
+    }
+
+    // 4 thread'in tamamlanması beklenir
+    for (auto& t : workers) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+
+    auto end_par = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> par_duration = end_par - start_par;
+    std::cout << "[4 Çekirdek] Geçen Süre   : " << par_duration.count() << " ms" << std::endl;
+
+    // ---------------------------------------------------------
+    // Kıyaslama ve Kayıt
+    // ---------------------------------------------------------
+    double speedup = seq_duration.count() / par_duration.count();
+    std::cout << "Hızlanma Oranı (Speedup) : " << speedup << "x" << std::endl;
+    std::cout << "========================================" << std::endl;
+
+    cv::imwrite("parallel_4cores_output.jpg", parallel_dst);
+    std::cout << "Çıktı 'parallel_4cores_output.jpg' olarak kaydedildi." << std::endl;
+
+    return 0;
+}
+
+========================================
+Görsel Boyutu      : 1600 x 1066
+Tespit Edilen Çekirdek Sayısı (N) : 2
+Resim Parça Sayısı : 2
+========================================
+[1 Çekirdek] Geçen Süre   : 37.2725 ms
+[2 Çekirdek] Geçen Süre  : 46.9146 ms
+Hızlanma Oranı (Speedup) : 0.794477x
+
+Görsel Boyutu         : 1600 x 1066
+Çalıştırılan Çekirdek : 4
+Bölünen Parça Sayısı  : 4
+========================================
+[1 Çekirdek] Geçen Süre   : 31.6863 ms
+[4 Çekirdek] Geçen Süre   : 21.569 ms
+Hızlanma Oranı (Speedup) : 1.46907x
