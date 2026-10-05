@@ -1,0 +1,95 @@
+%%writefile transform_parallel.cpp
+#include <iostream>
+#include <vector>
+#include <thread>
+#include <chrono>
+#include <iomanip>
+#include <opencv2/opencv.hpp>
+
+// Her bir iş parçacığının çalıştıracağı dönüşüm fonksiyonu
+// İşlem: Pixel_Yeni = saturate_cast(Pixel_Eski * 0.75 + 20)
+void processSlice(const cv::Mat& src, cv::Mat& dst, int start_row, int end_row, int slice_id, double& duration_ms) {
+    auto start_time = std::chrono::high_resolution_clock::now();
+
+    for (int r = start_row; r < end_row; ++r) {
+        const cv::Vec3b* src_ptr = src.ptr<cv::Vec3b>(r);
+        cv::Vec3b* dst_ptr = dst.ptr<cv::Vec3b>(r);
+
+        for (int c = 0; c < src.cols; ++c) {
+            for (int ch = 0; ch < 3; ++ch) {
+                // Derinliği 0.75 ile çarp, 20 ekle ve 0-255 aralığına kırp (saturate_cast)
+                dst_ptr[c][ch] = cv::saturate_cast<uchar>(src_ptr[c][ch] * 0.75f + 20.0f);
+            }
+        }
+    }
+
+    auto end_time = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> elapsed = end_time - start_time;
+    duration_ms = elapsed.count();
+}
+
+int main(int argc, char** argv) {
+    std::string path = (argc > 1) ? argv[1] : "output.jpg";
+
+    cv::Mat img = cv::imread(path);
+    if (img.empty()) {
+        std::cerr << "Hata: Görsel bulunamadı! Yol: " << path << std::endl;
+        return -1;
+    }
+
+    const int num_parts = 4; // 4 parça / 4 çekirdek
+    cv::Mat transformed_img = cv::Mat::zeros(img.size(), img.type());
+
+    std::cout << "==========================================================" << std::endl;
+    std::cout << "Görsel Boyutu       : " << img.cols << " x " << img.rows << std::endl;
+    std::cout << "Uygulanan Formül    : Yeni_Piksel = Piksel * 0.75 + 20" << std::endl;
+    std::cout << "Parça Sayısı        : " << num_parts << std::endl;
+    std::cout << "==========================================================" << std::endl;
+
+    std::vector<double> slice_durations(num_parts, 0.0);
+    std::vector<std::thread> workers;
+    workers.reserve(num_parts);
+
+    int rows_per_part = img.rows / num_parts;
+
+    auto total_start = std::chrono::high_resolution_clock::now();
+
+    // Resmi yatay dilimlere bölerek paralel thread'leri başlat
+    for (int i = 0; i < num_parts; ++i) {
+        int start_row = i * rows_per_part;
+        int end_row = (i == num_parts - 1) ? img.rows : (i + 1) * rows_per_part;
+
+        workers.emplace_back(processSlice, 
+                             std::cref(img), 
+                             std::ref(transformed_img), 
+                             start_row, 
+                             end_row, 
+                             i + 1, 
+                             std::ref(slice_durations[i]));
+    }
+
+    // Tüm parçaların tamamlanmasını bekle
+    for (auto& t : workers) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+
+    auto total_end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double, std::milli> total_duration = total_end - total_start;
+
+    // Süreleri yazdır
+    std::cout << "\n--- HER BİR PARÇANIN DÖNÜŞÜM SÜRELERİ ---" << std::endl;
+    for (int i = 0; i < num_parts; ++i) {
+        std::cout << "Parça " << (i + 1) << " Süresi: " 
+                  << std::fixed << std::setprecision(4) << slice_durations[i] << " ms" << std::endl;
+    }
+    std::cout << "Toplam Paralel İşlem Süresi: " << total_duration.count() << " ms" << std::endl;
+
+    // Birleştirilmiş çıktıyı diske kaydet
+    cv::imwrite("output_transformed.jpg", transformed_img);
+    std::cout << "\nSonuç 'output_transformed.jpg' olarak kaydedildi." << std::endl;
+    std::cout << "==========================================================" << std::endl;
+
+    return 0;
+}
