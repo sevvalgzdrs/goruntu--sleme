@@ -1,0 +1,30 @@
+%%writefile main.cpp
+#include <opencv2/opencv.hpp>
+#include <iostream>
+
+int main() {
+    
+    cv::Mat img = cv::imread("62256465-4788-4307-8487-3262e91c00c9.JPG", cv::IMREAD_GRAYSCALE);
+    if (img.empty()) {
+        std::cerr << "Hata: Görsel bulunamadı!" << std::endl;
+        return -1;
+    }
+    cv::Mat blurred;
+    cv::GaussianBlur(img, blurred, cv::Size(3, 3), 0.8);
+
+    
+    cv::Mat prewitt_y = (cv::Mat_<float>(3, 3) << 
+        -1, -1, -1,
+         0,  0,  0,
+         1,  1,  1
+    );
+    cv::Mat grad_y;
+    cv::filter2D(blurred, grad_y, CV_32F, prewitt_y);
+ 
+    cv::Mat abs_grad_y;
+    cv::convertScaleAbs(grad_y, abs_grad_y);
+    cv::imwrite("prewitt_yatay_sonuc.jpg", abs_grad_y);
+    std::cout << "Basarili: 'prewitt_yatay_sonuc.jpg' kaydedildi." << std::endl;
+
+    return 0;
+}
