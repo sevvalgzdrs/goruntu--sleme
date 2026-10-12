@@ -1,0 +1,29 @@
+%%writefile sobel_main.cpp
+#include <opencv2/opencv.hpp>
+#include <iostream>
+
+int main() {
+    cv::Mat img = cv::imread("62256465-4788-4307-8487-3262e91c00c9.JPG", cv::IMREAD_GRAYSCALE);
+    if (img.empty()) {
+        std::cerr << "Gorsel yuklenemedi!" << std::endl;
+        return -1;
+    }
+
+    cv::Mat blurred;
+    cv::GaussianBlur(img, blurred, cv::Size(3, 3), 0.8);
+
+    cv::Mat lap_kernel = (cv::Mat_<float>(3, 3) <<
+         0,  1,  0,
+         1, -4,  1,
+         0,  1,  0
+    );
+    
+    cv::Mat lap_float, lap_out;
+    cv::filter2D(blurred, lap_float, CV_32F, lap_kernel);
+    cv::convertScaleAbs(lap_float, lap_out);
+
+    cv::imwrite("laplacian_ciktisi.jpg", lap_out);
+    std::cout << "Laplacian cikti dosyasi basariyla olusturuldu." << std::endl;
+
+    return 0;
+}
