@@ -1,0 +1,122 @@
+%%writefile sobel_main.cpp
+#include <opencv2/opencv.hpp>
+#include <iostream>
+#include <vector>
+#include <chrono>
+#include <iomanip>
+
+// 7x7 LoG çekirdeği üretici
+cv::Mat createLoGKernel7x7(double sigma = 1.0) {
+    cv::Mat kernel(7, 7, CV_32F);
+    int half = 3;
+    double sigma2 = sigma * sigma;
+    double sigma4 = sigma2 * sigma2;
+    double sum = 0.0;
+    for (int y = -half; y <= half; ++y) {
+        for (int x = -half; x <= half; ++x) {
+            double r2 = x * x + y * y;
+            double v = - (1.0 / (CV_PI * sigma4)) * (1.0 - (r2 / (2.0 * sigma2))) * std::exp(-r2 / (2.0 * sigma2));
+            kernel.at<float>(y + half, x + half) = static_cast<float>(v);
+            sum += v;
+        }
+    }
+    kernel -= (sum / 49.0);
+    return kernel;
+}
+
+int main(int argc, char** argv) {
+    std::string imgPath = (argc > 1) ? argv[1] : "input.jpg";
+    cv::Mat img = cv::imread(imgPath, cv::IMREAD_GRAYSCALE);
+    if (img.empty()) {
+        std::cerr << "Hata: Gorsel okunamadi: " << imgPath << std::endl;
+        return -1;
+    }
+
+    std::cout << "Gorsel Boyutu: " << img.cols << "x" << img.rows << std::endl;
+    std::cout << "--------------------------------------------------------" << std::endl;
+    std::cout << std::left << std::setw(24) << "Algoritma"
+              << std::setw(20) << "Calisma Zamani (ms)" << std::endl;
+    std::cout << "--------------------------------------------------------" << std::endl;
+
+    // Isınma (warm-up) ve ortak yumuşatma
+    cv::Mat blurred;
+    cv::GaussianBlur(img, blurred, cv::Size(3, 3), 0.8);
+
+    // 1. CANNY EDGE DETECTOR
+
+    cv::Mat cannyEdges;
+    auto t0 = std::chrono::high_resolution_clock::now();
+    // cv::Canny kendi içinde Gauss, Sobel gradyanı, Non-Maximum Suppression
+    // ve Histerezis eşiklemesini otomatik yürütür.
+    cv::Canny(img, cannyEdges, 80, 160);
+    auto t1 = std::chrono::high_resolution_clock::now();
+    double timeCanny = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    cv::imwrite("out_canny.jpg", cannyEdges);
+    std::cout << std::left << std::setw(24) << "1. Canny (80-160)"
+              << std::fixed << std::setprecision(3) << timeCanny << " ms" << std::endl;
+
+    // 2. SOBEL 
+    cv::Mat sobelEdges;
+    t0 = std::chrono::high_resolution_clock::now();
+    cv::Mat gx, gy, absGx, absGy;
+    cv::Sobel(blurred, gx, CV_16S, 1, 0, 3);
+    cv::Sobel(blurred, gy, CV_16S, 0, 1, 3);
+    cv::convertScaleAbs(gx, absGx);
+    cv::convertScaleAbs(gy, absGy);
+    cv::addWeighted(absGx, 0.5, absGy, 0.5, 0, sobelEdges);
+    t1 = std::chrono::high_resolution_clock::now();
+    double timeSobel = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    cv::imwrite("out_sobel.jpg", sobelEdges);
+    std::cout << std::left << std::setw(24) << "2. Sobel (Gausslu)"
+              << std::fixed << std::setprecision(3) << timeSobel << " ms" << std::endl;
+
+   
+    // 3. PREWITT 
+    cv::Mat pxK = (cv::Mat_<float>(3, 3) << -1, 0, 1, -1, 0, 1, -1, 0, 1);
+    cv::Mat pyK = (cv::Mat_<float>(3, 3) << -1, -1, -1, 0, 0, 0, 1, 1, 1);
+    cv::Mat prewittEdges;
+    t0 = std::chrono::high_resolution_clock::now();
+    cv::Mat pgx, pgy, absPgx, absPgy;
+    cv::filter2D(blurred, pgx, CV_32F, pxK);
+    cv::filter2D(blurred, pgy, CV_32F, pyK);
+    cv::convertScaleAbs(pgx, absPgx);
+    cv::convertScaleAbs(pgy, absPgy);
+    cv::addWeighted(absPgx, 0.5, absPgy, 0.5, 0, prewittEdges);
+    t1 = std::chrono::high_resolution_clock::now();
+    double timePrewitt = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    cv::imwrite("out_prewitt.jpg", prewittEdges);
+    std::cout << std::left << std::setw(24) << "3. Prewitt (Gausslu)"
+              << std::fixed << std::setprecision(3) << timePrewitt << " ms" << std::endl;
+
+    
+    // 4. LAPLACIAN 
+    cv::Mat lapEdges;
+    t0 = std::chrono::high_resolution_clock::now();
+    cv::Mat lap;
+    cv::Laplacian(blurred, lap, CV_16S, 3);
+    cv::convertScaleAbs(lap, lapEdges);
+    t1 = std::chrono::high_resolution_clock::now();
+    double timeLap = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    cv::imwrite("out_laplacian.jpg", lapEdges);
+    std::cout << std::left << std::setw(24) << "4. Laplacian (Gausslu)"
+              << std::fixed << std::setprecision(3) << timeLap << " ms" << std::endl;
+
+   
+    // 5. LoG (Laplacian of Gaussian 7x7)
+    
+    cv::Mat logKernel = createLoGKernel7x7(1.0);
+    cv::Mat logEdges;
+    t0 = std::chrono::high_resolution_clock::now();
+    cv::Mat logF;
+    cv::filter2D(img, logF, CV_32F, logKernel);
+    cv::convertScaleAbs(logF, logEdges);
+    t1 = std::chrono::high_resolution_clock::now();
+    double timeLoG = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    cv::imwrite("out_log7x7.jpg", logEdges);
+    std::cout << std::left << std::setw(24) << "5. LoG (7x7)"
+              << std::fixed << std::setprecision(3) << timeLoG << " ms" << std::endl;
+
+    std::cout << "--------------------------------------------------------" << std::endl;
+    std::cout << "Tum sonuc cikti gorselleri disk uzerine kaydedildi." << std::endl;
+    return 0;
+}
