@@ -1,0 +1,29 @@
+%%writefile resize.cpp
+#include <iostream>
+#include <opencv2/opencv.hpp>
+
+int main(int argc, char** argv) {
+    std::string path = (argc > 1) ? argv[1] : "input.jpg";
+
+   
+    cv::Mat img = cv::imread(path);
+    if (img.empty()) {
+        std::cerr << "Hata: Görsel bulunamadı! Yol: " << path << std::endl;
+        return -1;
+    }
+
+    std::cout << "Orijinal Boyut: " << img.cols << "x" << img.rows << std::endl;
+
+   
+    cv::Mat resized_img;
+    
+    cv::resize(img, resized_img, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
+
+    std::cout << "Yeni Boyut: " << resized_img.cols << "x" << resized_img.rows << std::endl;
+
+    
+    cv::imwrite("output_half.jpg", resized_img);
+    std::cout << "Görsel başarıyla 'output_half.jpg' olarak kaydedildi." << std::endl;
+
+    return 0;
+}
