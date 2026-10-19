@@ -1,0 +1,143 @@
+#include <iostream>
+#include <vector>
+#include <cstdint>
+#include <cmath>
+#include <algorithm>
+#include <opencv2/opencv.hpp>
+
+
+cv::Mat myCLAHE(const cv::Mat& src, double clipLimit = 2.0, cv::Size gridSize = cv::Size(8, 8)) {
+    int rows = src.rows;
+    int cols = src.cols;
+    int numTilesX = gridSize.width;
+    int numTilesY = gridSize.height;
+
+    int tileW = cols / numTilesX;
+    int tileH = rows / numTilesY;
+
+  
+    std::vector<std::vector<std::vector<uint8_t>>> luts(
+        numTilesY, std::vector<std::vector<uint8_t>>(numTilesX, std::vector<uint8_t>(256, 0))
+    );
+
+   
+    for (int ty = 0; ty < numTilesY; ++ty) {
+        for (int tx = 0; tx < numTilesX; ++tx) {
+            int startX = tx * tileW;
+            int startY = ty * tileH;
+            int endX = (tx == numTilesX - 1) ? cols : startX + tileW;
+            int endY = (ty == numTilesY - 1) ? rows : startY + tileH;
+
+            int currentTilePixels = (endX - startX) * (endY - startY);
+
+         
+            std::vector<int> hist(256, 0);
+            for (int y = startY; y < endY; ++y) {
+                const uint8_t* rowPtr = src.ptr<uint8_t>(y);
+                for (int x = startX; x < endX; ++x) {
+                    hist[rowPtr[x]]++;
+                }
+            }
+
+       
+            int actualClipLimit = static_cast<int>(clipLimit * currentTilePixels / 256.0);
+            if (actualClipLimit < 1) actualClipLimit = 1;
+
+            int clippedExcess = 0;
+            for (int i = 0; i < 256; ++i) {
+                if (hist[i] > actualClipLimit) {
+                    clippedExcess += (hist[i] - actualClipLimit);
+                    hist[i] = actualClipLimit;
+                }
+            }
+
+         
+            int bonus = clippedExcess / 256;
+            int remainder = clippedExcess % 256;
+            for (int i = 0; i < 256; ++i) {
+                hist[i] += bonus;
+                if (i < remainder) hist[i]++;
+            }
+
+         
+            std::vector<int> cdf(256, 0);
+            cdf[0] = hist[0];
+            for (int i = 1; i < 256; ++i) {
+                cdf[i] = cdf[i - 1] + hist[i];
+            }
+
+          
+            for (int i = 0; i < 256; ++i) {
+                float mapped = (static_cast<float>(cdf[i]) / currentTilePixels) * 255.0f;
+                luts[ty][tx][i] = static_cast<uint8_t>(std::clamp(std::round(mapped), 0.0f, 255.0f));
+            }
+        }
+    }
+
+ 
+    cv::Mat dst = cv::Mat::zeros(src.size(), src.type());
+
+    for (int y = 0; y < rows; ++y) {
+        const uint8_t* srcRow = src.ptr<uint8_t>(y);
+        uint8_t* dstRow = dst.ptr<uint8_t>(y);
+
+        
+        float fy = (y - (tileH / 2.0f)) / tileH;
+        int y1 = static_cast<int>(std::floor(fy));
+        int y2 = y1 + 1;
+        float ay = fy - y1;
+
+        y1 = std::clamp(y1, 0, numTilesY - 1);
+        y2 = std::clamp(y2, 0, numTilesY - 1);
+
+        for (int x = 0; x < cols; ++x) {
+            uint8_t val = srcRow[x];
+
+           
+            float fx = (x - (tileW / 2.0f)) / tileW;
+            int x1 = static_cast<int>(std::floor(fx));
+            int x2 = x1 + 1;
+            float ax = fx - x1;
+
+            x1 = std::clamp(x1, 0, numTilesX - 1);
+            x2 = std::clamp(x2, 0, numTilesX - 1);
+
+        
+            float valTL = luts[y1][x1][val];
+            float valTR = luts[y1][x2][val];
+            float valBL = luts[y2][x1][val];
+            float valBR = luts[y2][x2][val];
+
+          
+            float top = (1.0f - ax) * valTL + ax * valTR;
+            float bottom = (1.0f - ax) * valBL + ax * valBR;
+            float result = (1.0f - ay) * top + ay * bottom;
+
+            dstRow[x] = static_cast<uint8_t>(std::clamp(std::round(result), 0.0f, 255.0f));
+        }
+    }
+
+    return dst;
+}
+
+int main() {
+  
+    std::string inputPath = "PHOTO-2026-10-05-09-35-54_3.jpg";
+    cv::Mat src = cv::imread(inputPath, cv::IMREAD_GRAYSCALE);
+
+    if (src.empty()) {
+        std::cerr << "Resim yuklenemedi: " << inputPath << std::endl;
+        return 1;
+    }
+
+    cv::Mat opencvClaheDst;
+    cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.0, cv::Size(8, 8));
+    clahe->apply(src, opencvClaheDst);
+    cv::imwrite("clahe_opencv.jpg", opencvClaheDst);
+
+    cv::Mat manualClaheDst = myCLAHE(src, 2.0, cv::Size(8, 8));
+    cv::imwrite("clahe_manual.jpg", manualClaheDst);
+
+    std::cout << "Basarili: 'clahe_opencv.jpg' ve 'clahe_manual.jpg' dosyaları uretildi!" << std::endl;
+    return 0;
+}
