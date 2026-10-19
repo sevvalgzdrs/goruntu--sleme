@@ -1,0 +1,65 @@
+#include <iostream>
+#include <vector>
+#include <cstdint>
+#include <algorithm>
+#include <opencv2/opencv.hpp>
+
+// 5x5 Manuel Medyan Filtresi 
+cv::Mat myMedianFilter5x5(const cv::Mat& src) {
+    int rows = src.rows;
+    int cols = src.cols;
+    cv::Mat dst = cv::Mat::zeros(src.size(), src.type());
+
+   
+    std::vector<uint8_t> window(25);
+
+    for (int y = 0; y < rows; ++y) {
+        uint8_t* dstRow = dst.ptr<uint8_t>(y);
+
+        for (int x = 0; x < cols; ++x) {
+            int k = 0;
+
+           
+            for (int ky = -2; ky <= 2; ++ky) {
+                int ny = std::clamp(y + ky, 0, rows - 1);
+                const uint8_t* srcRow = src.ptr<uint8_t>(ny);
+
+                for (int kx = -2; kx <= 2; ++kx) {
+                    int nx = std::clamp(x + kx, 0, cols - 1);
+                    window[k++] = srcRow[nx];
+                }
+            }
+
+            
+            std::nth_element(window.begin(), window.begin() + 12, window.end());
+            
+            
+            dstRow[x] = window[12];
+        }
+    }
+
+    return dst;
+}
+
+int main() {
+
+    std::string inputPath = "IMG_0723.WEBP";
+    cv::Mat src = cv::imread(inputPath, cv::IMREAD_GRAYSCALE);
+
+    if (src.empty()) {
+        std::cerr << "Resim okunamadi: " << inputPath << std::endl;
+        return 1;
+    }
+
+    // 1. OpenCV'nin hazır medyan filtresi (5x5)
+    cv::Mat opencvMedian;
+    cv::medianBlur(src, opencvMedian, 5);
+    cv::imwrite("medyan_opencv_5x5.png", opencvMedian);
+
+    // 2. Manuel yazılan 5x5 medyan filtresi
+    cv::Mat customMedian = myMedianFilter5x5(src);
+    cv::imwrite("medyan_manuel_5x5.png", customMedian);
+
+    std::cout << "Basariyla tamamlandi:\n- medyan_opencv_5x5.png\n- medyan_manuel_5x5.png" << std::endl;
+    return 0;
+}
