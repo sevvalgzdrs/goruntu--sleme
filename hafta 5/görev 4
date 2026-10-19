@@ -1,0 +1,138 @@
+%%writefile renk_uzayi.cpp
+#include <opencv2/opencv.hpp>
+#include <iostream>
+#include <vector>
+#include <string>
+#include <cmath>
+#include <cstdint>
+
+typedef cv::Mat (*RenkDonusturucu)(const cv::Mat&);
+
+
+cv::Mat bgrToRgbOzel(const cv::Mat& src) {
+    cv::Mat dst(src.rows, src.cols, CV_8UC3);
+    for (int i = 0; i < src.rows; ++i) {
+        const cv::Vec3b* srcRow = src.ptr<cv::Vec3b>(i);
+        cv::Vec3b* dstRow = dst.ptr<cv::Vec3b>(i);
+        for (int j = 0; j < src.cols; ++j) {
+            dstRow[j][0] = srcRow[j][2]; // R
+            dstRow[j][1] = srcRow[j][1]; // G
+            dstRow[j][2] = srcRow[j][0]; // B
+        }
+    }
+    return dst;
+}
+
+
+cv::Mat bgrToBgraOzel(const cv::Mat& src) {
+    cv::Mat dst(src.rows, src.cols, CV_8UC4);
+    for (int i = 0; i < src.rows; ++i) {
+        const cv::Vec3b* srcRow = src.ptr<cv::Vec3b>(i);
+        cv::Vec4b* dstRow = dst.ptr<cv::Vec4b>(i);
+        for (int j = 0; j < src.cols; ++j) {
+            dstRow[j][0] = srcRow[j][0]; // B
+            dstRow[j][1] = srcRow[j][1]; // G
+            dstRow[j][2] = srcRow[j][2]; // R
+            dstRow[j][3] = 255;          // Alfa (Opak)
+        }
+    }
+    return dst;
+}
+
+
+cv::Mat bgrToRgbaOzel(const cv::Mat& src) {
+    cv::Mat dst(src.rows, src.cols, CV_8UC4);
+    for (int i = 0; i < src.rows; ++i) {
+        const cv::Vec3b* srcRow = src.ptr<cv::Vec3b>(i);
+        cv::Vec4b* dstRow = dst.ptr<cv::Vec4b>(i);
+        for (int j = 0; j < src.cols; ++j) {
+            dstRow[j][0] = srcRow[j][2]; // R
+            dstRow[j][1] = srcRow[j][1]; // G
+            dstRow[j][2] = srcRow[j][0]; // B
+            dstRow[j][3] = 255;          // Alfa (Opak)
+        }
+    }
+    return dst;
+}
+
+
+void testEtVeKiyasla(const cv::Mat& kaynak,
+                     RenkDonusturucu donusturucu,
+                     int opencvKodu,
+                     const std::string& donusumAdi) {
+   
+    cv::Mat ozelSonuc = donusturucu(kaynak);
+
+    
+    cv::Mat cvSonuc;
+    cv::cvtColor(kaynak, cvSonuc, opencvKodu);
+
+   
+    int64_t toplamHata = 0;
+    int kanallar = ozelSonuc.channels();
+
+    for (int i = 0; i < kaynak.rows; ++i) {
+        const uchar* ptrOzel = ozelSonuc.ptr<uchar>(i);
+        const uchar* ptrCV   = cvSonuc.ptr<uchar>(i);
+        int toplamBayt = kaynak.cols * kanallar;
+
+        for (int j = 0; j < toplamBayt; ++j) {
+            toplamHata += std::abs(static_cast<int>(ptrOzel[j]) - static_cast<int>(ptrCV[j]));
+        }
+    }
+
+    std::cout << "Dönüşüm: " << donusumAdi << std::endl;
+    std::cout << "  - Toplam Mutlak Hata (SAD) : " << toplamHata << std::endl;
+    std::cout << "  - Beklenen Hata Değeri     : 0" << std::endl;
+    std::cout << "  - Durum                    : " 
+              << (toplamHata == 0 ? "BAŞARILI (HATA SIFIR)" : "HATA BULUNDU") << std::endl;
+    std::cout << "--------------------------------------------------------" << std::endl;
+}
+
+int main() {
+    cv::Mat resim = cv::imread("image1.jpg");
+    if (resim.empty()) {
+        std::cerr << "Hata: Görüntü yüklenemedi!" << std::endl;
+        return -1;
+    }
+
+    std::cout << "Görüntü Boyutları: " << resim.cols << "x" << resim.rows 
+              << " (" << (resim.cols * resim.rows) << " piksel)" << std::endl;
+    std::cout << "--------------------------------------------------------" << std::endl;
+
+    
+    struct DonusumGorevi {
+        std::string adi;
+        RenkDonusturucu fonksiyon;
+        int opencvKodu;
+    };
+
+    std::vector<DonusumGorevi> testListesi = {
+        {"BGR -> RGB",  bgrToRgbOzel,  cv::COLOR_BGR2RGB},
+        {"BGR -> BGRA", bgrToBgraOzel, cv::COLOR_BGR2BGRA},
+        {"BGR -> RGBA", bgrToRgbaOzel, cv::COLOR_BGR2RGBA}
+    };
+
+
+    for (const auto& gorev : testListesi) {
+        testEtVeKiyasla(resim, gorev.fonksiyon, gorev.opencvKodu, gorev.adi);
+    }
+
+    return 0;
+}
+--------------------------------------------------------
+Dönüşüm: BGR -> RGB
+  - Toplam Mutlak Hata (SAD) : 0
+  - Beklenen Hata Değeri     : 0
+  - Durum                    : BAŞARILI (HATA SIFIR)
+--------------------------------------------------------
+Dönüşüm: BGR -> BGRA
+  - Toplam Mutlak Hata (SAD) : 0
+  - Beklenen Hata Değeri     : 0
+  - Durum                    : BAŞARILI (HATA SIFIR)
+--------------------------------------------------------
+Dönüşüm: BGR -> RGBA
+  - Toplam Mutlak Hata (SAD) : 0
+  - Beklenen Hata Değeri     : 0
+  - Durum                    : BAŞARILI (HATA SIFIR)
+--------------------------------------------------------
