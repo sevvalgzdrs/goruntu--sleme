@@ -1,0 +1,78 @@
+#include <iostream>
+#include <filesystem>
+#include <string>
+#include <algorithm>
+#include <vector>
+#include <opencv2/opencv.hpp>
+namespace fs = std::filesystem;
+
+
+bool isImageFile(const fs::path& filePath) {
+    static const std::vector<std::string> validExtensions = {
+        ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"
+    };
+
+    std::string ext = filePath.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+
+    return std::find(validExtensions.begin(), validExtensions.end(), ext) != validExtensions.end();
+}
+
+int main() {
+    const fs::path inputDir = "./kaynak_klasor";
+    const fs::path outputDir = "./boyutlandirilmis_klasor";
+
+    const int targetWidth = 1024;
+    const int targetHeight = 768;
+
+    if (!fs::exists(outputDir)) {
+        try {
+            fs::create_directories(outputDir);
+        } catch (const fs::filesystem_error& e) {
+            std::cerr << "Hedef klasor olusturulamadi: " << e.what() << '\n';
+            return 1;
+        }
+    }
+
+    if (!fs::exists(inputDir) || !fs::is_directory(inputDir)) {
+        std::cerr << "Kaynak klasor bulunamadi veya bir dizin degil: " << inputDir << '\n';
+        return 1;
+    }
+
+    size_t processedCount = 0;
+
+    for (const auto& entry : fs::directory_iterator(inputDir)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+
+        const fs::path& filePath = entry.path();
+
+        if (isImageFile(filePath)) {
+            
+            cv::Mat img = cv::imread(filePath.string(), cv::IMREAD_COLOR);
+
+            if (img.empty()) {
+                std::cerr << "Goruntu okunamadi: " << filePath.filename().string() << '\n';
+                continue;
+            }
+
+            cv::Mat resizedImg;
+          
+            cv::resize(img, resizedImg, cv::Size(targetWidth, targetHeight), 0, 0, cv::INTER_AREA);
+
+            fs::path outputPath = outputDir / filePath.filename();
+            bool success = cv::imwrite(outputPath.string(), resizedImg);
+
+            if (success) {
+                std::cout << "Basarili: " << filePath.filename().string() << " -> " << outputPath.string() << '\n';
+                processedCount++;
+            } else {
+                std::cerr << "Kaydedilemedi: " << filePath.filename().string() << '\n';
+            }
+        }
+    }
+
+    std::cout << "\nIslem tamamlandi. Toplam islenen gorsel: " << processedCount << '\n';
+    return 0;
+}
