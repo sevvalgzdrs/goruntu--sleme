@@ -1,0 +1,29 @@
+#include <iostream>
+#include <opencv2/opencv.hpp>
+
+int main() {
+  
+    cv::Mat grayImg = cv::imread("image1.jpg", cv::IMREAD_GRAYSCALE);
+
+    if (grayImg.empty()) {
+        std::cerr << "Gorsel yuklenemedi!" << '\n';
+        return -1;
+    }
+
+    
+    cv::Mat lut(1, 256, CV_8U);
+    uchar* p = lut.ptr();
+    for(int i = 0; i < 256; ++i){
+        p[i] = static_cast<uchar>((i / 4) * (255.0 / 63.0));
+    }
+
+    cv::Mat quantizedImg;
+    cv::LUT(grayImg, lut, quantizedImg);
+
+   
+    cv::imwrite("gray_8bit.jpg", grayImg);
+    cv::imwrite("quantized_6bit.jpg", quantizedImg);
+
+   
+    cv::Mat comparison;
+    cv::h
