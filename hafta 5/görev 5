@@ -1,0 +1,61 @@
+%%writefile guvenlik_renklendir.cpp
+#include <opencv2/opencv.hpp>
+#include <iostream>
+#include <vector>
+#include <string>
+
+int main() {
+  
+    std::vector<std::string> dosyaAdlari = {
+        "image_0_176.jpg",
+        "image_0_1747.jpg",
+        "image_0_1757.jpg",
+        "image_0_1787.jpg",
+        "image_0_1922.jpg"
+    };
+
+    for (size_t i = 0; i < dosyaAdlari.size(); ++i) {
+      
+        cv::Mat bgrResim = cv::imread(dosyaAdlari[i]);
+        if (bgrResim.empty()) {
+            std::cerr << "Uyarı: " << dosyaAdlari[i] << " dosyası açılamadı!" << std::endl;
+            continue;
+        }
+
+    
+        cv::Mat griResim;
+        cv::cvtColor(bgrResim, griResim, cv::COLOR_BGR2GRAY);
+
+      
+        
+        cv::Mat renklendirilmisResim;
+        cv::applyColorMap(griResim, renklendirilmisResim, cv::COLORMAP_JET);
+
+       
+        cv::Mat gri3Kanal;
+        cv::cvtColor(griResim, gri3Kanal, cv::COLOR_GRAY2BGR);
+
+        cv::Mat yanYanaKiyas;
+        std::vector<cv::Mat> resimler = {bgrResim, gri3Kanal, renklendirilmisResim};
+        cv::hconcat(resimler, yanYanaKiyas);
+
+        
+        std::string ciktiAdi = "cikti_" + std::to_string(i + 1) + ".jpg";
+        cv::imwrite(ciktiAdi, yanYanaKiyas);
+
+     
+        std::string pencereAdi = "Goruntu " + std::to_string(i + 1) + " (Orijinal - Gri - JET)";
+        cv::namedWindow(pencereAdi, cv::WINDOW_NORMAL);
+        cv::resizeWindow(pencereAdi, 1200, 400);
+        cv::imshow(pencereAdi, yanYanaKiyas);
+
+        std::cout << dosyaAdlari[i] << " islendi ve " << ciktiAdi << " olarak kaydedildi." << std::endl;
+    }
+
+    std::cout << "Görselleri kapatmak için herhangi bir tuşa basınız..." << std::endl;
+    cv::waitKey(0);
+    return 0;
+}
+
+X-RAY cihazkarında yoğunluj olarak mavi, yeşil, sarı ve kırmızı renkleri kullanılıyormuş bu sebeple en uygun 
+renk paleti COLORMAP_JET olmalıdır bu sayede orijinal resme kıyasla çanta içindeki objeler daha belirgin görünür
