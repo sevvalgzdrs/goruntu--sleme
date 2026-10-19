@@ -1,0 +1,340 @@
+%%writefile cuda_goruntu_isleme
+#include <iostream>
+#include <vector>
+#include <string>
+#include <cmath>
+#include <cstdint>
+#include <cuda_runtime.h>
+#include <opencv2/opencv.hpp>
+
+
+
+#define CUDA_CHECK(call) \
+    do { \
+        cudaError_t err = call; \
+        if (err != cudaSuccess) { \
+            std::cerr << "CUDA Hatasi: " << cudaGetErrorString(err) \
+                      << " Dosya: " << __FILE__ << " Satir: " << __LINE__ << std::endl; \
+            exit(EXIT_FAILURE); \
+        } \
+    } while (0)
+
+// GÖREV 1-2: CUDA İLE KANAL BAZLI HİSTOGRAM HESAPLAMA 
+__global__ void histogramKanalKernel(const uchar* __restrict__ d_bgr, 
+                                     int* __restrict__ d_hist, 
+                                     int width, int height, int kanalIndeks) {
+    __shared__ int yerelHist[256];
+
+  
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    if (tid < 256) {
+        yerelHist[tid] = 0;
+    }
+    __syncthreads();
+
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (x < width && y < height) {
+        int pikselIndeks = (y * width + x) * 3 + kanalIndeks;
+        uchar deger = d_bgr[pikselIndeks];
+        atomicAdd(&yerelHist[deger], 1);
+    }
+    __syncthreads();
+
+   
+    if (tid < 256) {
+        atomicAdd(&d_hist[tid], yerelHist[tid]);
+    }
+}
+
+
+// GÖREV 3: BGR -> GRİ SEVİYE DÖNÜŞÜMÜ VE HATA HESABI
+
+__global__ void bgrToGrayKernel(const uchar* __restrict__ d_bgr, 
+                                uchar* __restrict__ d_gray, 
+                                int width, int height) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (x < width && y < height) {
+        int idx = y * width + x;
+        float b = static_cast<float>(d_bgr[idx * 3 + 0]);
+        float g = static_cast<float>(d_bgr[idx * 3 + 1]);
+        float r = static_cast<float>(d_bgr[idx * 3 + 2]);
+        float gri = 0.114f * b + 0.587f * g + 0.299f * r;
+        int yuvarlanmis = __float2int_rn(gri);
+        d_gray[idx] = static_cast<uchar>(yuvarlanmis > 255 ? 255 : (yuvarlanmis < 0 ? 0 : yuvarlanmis));
+    }
+}
+
+
+__global__ void sadKernel(const uchar* __restrict__ imgA, 
+                          const uchar* __restrict__ imgB, 
+                          unsigned long long* __restrict__ d_toplamHata, 
+                          int toplamBayt) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < toplamBayt) {
+        int fark = abs(static_cast<int>(imgA[idx]) - static_cast<int>(imgB[idx]));
+        if (fark > 0) {
+            atomicAdd(d_toplamHata, static_cast<unsigned long long>(fark));
+        }
+    }
+}
+
+
+// GÖREV 4: FONKSİYON GÖSTERİCİSİ (FUNCTION POINTER) İLE RENK UZAYI DÖNÜŞÜMÜ
+
+
+typedef void (*GpuDonusturucu)(const uchar*, uchar*, int, int);
+
+
+__device__ void d_bgrToRgb(const uchar* d_in, uchar* d_out, int idx, int /*toplamPiksel*/) {
+    d_out[idx * 3 + 0] = d_in[idx * 3 + 2]; // R
+    d_out[idx * 3 + 1] = d_in[idx * 3 + 1]; // G
+    d_out[idx * 3 + 2] = d_in[idx * 3 + 0]; // B
+}
+
+
+__device__ void d_bgrToBgra(const uchar* d_in, uchar* d_out, int idx, int /*toplamPiksel*/) {
+    d_out[idx * 4 + 0] = d_in[idx * 3 + 0]; // B
+    d_out[idx * 4 + 1] = d_in[idx * 3 + 1]; // G
+    d_out[idx * 4 + 2] = d_in[idx * 3 + 2]; // R
+    d_out[idx * 4 + 3] = 255;              // Alfa
+}
+
+
+__device__ void d_bgrToRgba(const uchar* d_in, uchar* d_out, int idx, int /*toplamPiksel*/) {
+    d_out[idx * 4 + 0] = d_in[idx * 3 + 2]; // R
+    d_out[idx * 4 + 1] = d_in[idx * 3 + 1]; // G
+    d_out[idx * 4 + 2] = d_in[idx * 3 + 0]; // B
+    d_out[idx * 4 + 3] = 255;              // Alfa
+}
+
+
+__device__ GpuDonusturucu pBgrToRgb  = d_bgrToRgb;
+__device__ GpuDonusturucu pBgrToBgra = d_bgrToBgra;
+__device__ GpuDonusturucu pBgrToRgba = d_bgrToRgba;
+
+
+__global__ void renkDonusturucuKernel(const uchar* __restrict__ d_in, 
+                                      uchar* __restrict__ d_out, 
+                                      GpuDonusturucu donusturucu, 
+                                      int toplamPiksel) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < toplamPiksel) {
+        (*donusturucu)(d_in, d_out, idx, toplamPiksel);
+    }
+}
+
+
+// GÖREV 5: X-RAY / GÜVENLİK İÇİN CUDA JET PSEUDOCOLOR (SAHTE RENKLENDİRME)
+
+
+__device__ void jetRenkDonustur(uchar val, uchar& b, uchar& g, uchar& r) {
+    float v = val / 255.0f;
+    float dv = 0.25f;
+
+    float red = 1.5f - fabsf(4.0f * v - 3.0f);
+    float green = 1.5f - fabsf(4.0f * v - 2.0f);
+    float blue = 1.5f - fabsf(4.0f * v - 1.0f);
+
+    r = static_cast<uchar>(fminf(fmaxf(red, 0.0f), 1.0f) * 255.0f);
+    g = static_cast<uchar>(fminf(fmaxf(green, 0.0f), 1.0f) * 255.0f);
+    b = static_cast<uchar>(fminf(fmaxf(blue, 0.0f), 1.0f) * 255.0f);
+}
+
+__global__ void jetColorMapKernel(const uchar* __restrict__ d_gray, 
+                                  uchar* __restrict__ d_coloredBgr, 
+                                  int toplamPiksel) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < toplamPiksel) {
+        uchar b, g, r;
+        jetRenkDonustur(d_gray[idx], b, g, r);
+        d_coloredBgr[idx * 3 + 0] = b;
+        d_coloredBgr[idx * 3 + 1] = g;
+        d_coloredBgr[idx * 3 + 2] = r;
+    }
+}
+
+
+// ANA FONKSİYON VE TEST BLOKLARI
+
+int main() {
+   
+    // BÖLÜM 1,2 & 3
+
+    std::cout << ">>> GÖREV 1, 2 & 3 <<<" << std::endl;
+    cv::Mat img = cv::imread("image1.jpg");
+    if (img.empty()) {
+        std::cerr << "image1.jpg bulunamadi!" << std::endl;
+        return -1;
+    }
+
+    int w = img.cols;
+    int h = img.rows;
+    int toplamPiksel = w * h;
+    size_t bgrBoyut = toplamPiksel * 3 * sizeof(uchar);
+    size_t grayBoyut = toplamPiksel * sizeof(uchar);
+
+    uchar *d_bgr, *d_gray;
+    CUDA_CHECK(cudaMalloc(&d_bgr, bgrBoyut));
+    CUDA_CHECK(cudaMalloc(&d_gray, grayBoyut));
+    CUDA_CHECK(cudaMemcpy(d_bgr, img.data, bgrBoyut, cudaMemcpyHostToDevice));
+
+ 
+    int *d_hist;
+    CUDA_CHECK(cudaMalloc(&d_hist, 256 * sizeof(int)));
+    dim3 blockSize2D(16, 16);
+    dim3 gridSize2D((w + blockSize2D.x - 1) / blockSize2D.x, (h + blockSize2D.y - 1) / blockSize2D.y);
+
+    const char* kanalAdlari[3] = {"Mavi (Blue)", "Yesil (Green)", "Kirmizi (Red)"};
+    for (int k = 0; k < 3; ++k) {
+        CUDA_CHECK(cudaMemset(d_hist, 0, 256 * sizeof(int)));
+        histogramKanalKernel<<<gridSize2D, blockSize2D>>>(d_bgr, d_hist, w, h, k);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<int> h_hist(256);
+        CUDA_CHECK(cudaMemcpy(h_hist.data(), d_hist, 256 * sizeof(int), cudaMemcpyDeviceToHost));
+        
+        auto maxIt = std::max_element(h_hist.begin(), h_hist.end());
+        int pikDeger = std::distance(h_hist.begin(), maxIt);
+        std::cout << "CUDA " << kanalAdlari[k] << " Kanalı Zirvesi: " 
+                  << pikDeger << " (Piksel Sayisi: " << *maxIt << ")" << std::endl;
+    }
+    cudaFree(d_hist);
+
+    
+    bgrToGrayKernel<<<gridSize2D, blockSize2D>>>(d_bgr, d_gray, w, h);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    cv::Mat h_grayCuda(h, w, CV_8UC1);
+    CUDA_CHECK(cudaMemcpy(h_grayCuda.data, d_gray, grayBoyut, cudaMemcpyDeviceToHost));
+
+    cv::Mat h_grayOpenCV;
+    cv::cvtColor(img, h_grayOpenCV, cv::COLOR_BGR2GRAY);
+
+    uchar* d_grayOpenCV;
+    CUDA_CHECK(cudaMalloc(&d_grayOpenCV, grayBoyut));
+    CUDA_CHECK(cudaMemcpy(d_grayOpenCV, h_grayOpenCV.data, grayBoyut, cudaMemcpyHostToDevice));
+
+    unsigned long long* d_sadHata;
+    CUDA_CHECK(cudaMalloc(&d_sadHata, sizeof(unsigned long long)));
+    CUDA_CHECK(cudaMemset(d_sadHata, 0, sizeof(unsigned long long)));
+
+    int blockSize1D = 256;
+    int gridSize1D = (toplamPiksel + blockSize1D - 1) / blockSize1D;
+    sadKernel<<<gridSize1D, blockSize1D>>>(d_gray, d_grayOpenCV, d_sadHata, toplamPiksel);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    unsigned long long h_sadHata = 0;
+    CUDA_CHECK(cudaMemcpy(&h_sadHata, d_sadHata, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+    std::cout << "Gri Dönüşüm Toplam Mutlak Hata (SAD): " << h_sadHata << std::endl;
+    std::cout << "--------------------------------------------------------" << std::endl;
+
+    cudaFree(d_gray);
+    cudaFree(d_grayOpenCV);
+    cudaFree(d_sadHata);
+
+    
+    // BÖLÜM 4
+    std::cout << ">>> GÖREV 4 <<<" << std::endl;
+
+    struct TestGorev {
+        std::string ad;
+        const char* sembolAdi;
+        int opencvKodu;
+        int kanalSayisi;
+    };
+
+    std::vector<TestGorev> donusumler = {
+        {"BGR -> RGB",  "pBgrToRgb",  cv::COLOR_BGR2RGB,  3},
+        {"BGR -> BGRA", "pBgrToBgra", cv::COLOR_BGR2BGRA, 4},
+        {"BGR -> RGBA", "pBgrToRgba", cv::COLOR_BGR2RGBA, 4}
+    };
+
+    for (const auto& t : donusumler) {
+        GpuDonusturucu h_funcPtr;
+        CUDA_CHECK(cudaMemcpyFromSymbol(&h_funcPtr, t.sembolAdi, sizeof(GpuDonusturucu)));
+
+        size_t hedefBoyut = toplamPiksel * t.kanalSayisi * sizeof(uchar);
+        uchar *d_outCuda, *d_outOpenCV;
+        CUDA_CHECK(cudaMalloc(&d_outCuda, hedefBoyut));
+        CUDA_CHECK(cudaMalloc(&d_outOpenCV, hedefBoyut));
+
+        renkDonusturucuKernel<<<gridSize1D, blockSize1D>>>(d_bgr, d_outCuda, h_funcPtr, toplamPiksel);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        cv::Mat cvRef;
+        cv::cvtColor(img, cvRef, t.opencvKodu);
+        CUDA_CHECK(cudaMemcpy(d_outOpenCV, cvRef.data, hedefBoyut, cudaMemcpyHostToDevice));
+
+        unsigned long long *d_hata;
+        CUDA_CHECK(cudaMalloc(&d_hata, sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMemset(d_hata, 0, sizeof(unsigned long long)));
+
+        int toplamBayt = toplamPiksel * t.kanalSayisi;
+        int gridTest = (toplamBayt + blockSize1D - 1) / blockSize1D;
+        sadKernel<<<gridTest, blockSize1D>>>(d_outCuda, d_outOpenCV, d_hata, toplamBayt);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        unsigned long long sonucHata = 0;
+        CUDA_CHECK(cudaMemcpy(&sonucHata, d_hata, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+
+        std::cout << "Dönüşüm: " << t.ad 
+                  << " | CUDA Hata Değeri (SAD): " << sonucHata 
+                  << " | Sonuç: " << (sonucHata == 0 ? "BAŞARILI (SIFIR HATA)" : "BAŞARISIZ") << std::endl;
+
+        cudaFree(d_outCuda);
+        cudaFree(d_outOpenCV);
+        cudaFree(d_hata);
+    }
+    std::cout << "--------------------------------------------------------" << std::endl;
+    cudaFree(d_bgr);
+
+    
+    // BÖLÜM 5
+    std::cout << ">>> GÖREV 5 <<<" << std::endl;
+    std::vector<std::string> xrayDosyalari = {
+        "image_0_176.jpg", "image_0_1747.jpg", "image_0_1757.jpg",
+        "image_0_1787.jpg", "image_0_1922.jpg"
+    };
+
+    for (size_t i = 0; i < xrayDosyalari.size(); ++i) {
+        cv::Mat xray = cv::imread(xrayDosyalari[i]);
+        if (xray.empty()) continue;
+
+        int xw = xray.cols, xh = xray.rows;
+        int xPiksel = xw * xh;
+
+        uchar *d_xrayBgr, *d_xrayGray, *d_xrayJet;
+        CUDA_CHECK(cudaMalloc(&d_xrayBgr, xPiksel * 3 * sizeof(uchar)));
+        CUDA_CHECK(cudaMalloc(&d_xrayGray, xPiksel * sizeof(uchar)));
+        CUDA_CHECK(cudaMalloc(&d_xrayJet, xPiksel * 3 * sizeof(uchar)));
+
+        CUDA_CHECK(cudaMemcpy(d_xrayBgr, xray.data, xPiksel * 3 * sizeof(uchar), cudaMemcpyHostToDevice));
+
+        
+        dim3 gDim((xw + 15) / 16, (xh + 15) / 16);
+        dim3 bDim(16, 16);
+        bgrToGrayKernel<<<gDim, bDim>>>(d_xrayBgr, d_xrayGray, xw, xh);
+
+       
+        int g1D = (xPiksel + 255) / 256;
+        jetColorMapKernel<<<g1D, 256>>>(d_xrayGray, d_xrayJet, xPiksel);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        cv::Mat jetSonuc(xh, xw, CV_8UC3);
+        CUDA_CHECK(cudaMemcpy(jetSonuc.data, d_xrayJet, xPiksel * 3 * sizeof(uchar), cudaMemcpyDeviceToHost));
+
+        std::string kayitYolu = "cuda_jet_" + std::to_string(i + 1) + ".jpg";
+        cv::imwrite(kayitYolu, jetSonuc);
+        std::cout << xrayDosyalari[i] << " -> CUDA ile işlendi ve " << kayitYolu << " olarak kaydedildi." << std::endl;
+
+        cudaFree(d_xrayBgr);
+        cudaFree(d_xrayGray);
+        cudaFree(d_xrayJet);
+    }
+
+    return 0;
+}
