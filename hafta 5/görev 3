@@ -1,0 +1,96 @@
+%%writefile griye_donustur.cpp
+#include <opencv2/opencv.hpp>
+#include <iostream>
+#include <cmath>
+#include <cstdint>
+
+
+cv::Mat bgrToGrayOzel(const cv::Mat& bgrResim) {
+  
+    cv::Mat griResim(bgrResim.rows, bgrResim.cols, CV_8UC1);
+
+    for (int i = 0; i < bgrResim.rows; ++i) {
+        const cv::Vec3b* bgrPtr = bgrResim.ptr<cv::Vec3b>(i);
+        uchar* griPtr = griResim.ptr<uchar>(i);
+
+        for (int j = 0; j < bgrResim.cols; ++j) {
+            float b = static_cast<float>(bgrPtr[j][0]);
+            float g = static_cast<float>(bgrPtr[j][1]);
+            float r = static_cast<float>(bgrPtr[j][2]);
+
+            float griDeger = 0.114f * b + 0.587f * g + 0.299f * r;
+
+            griPtr[j] = cv::saturate_cast<uchar>(std::round(griDeger));
+        }
+    }
+
+    return griResim;
+}
+
+int main() {
+   
+    cv::Mat img = cv::imread("image1.jpg");
+
+    if (img.empty()) {
+        std::cerr << "Hata: Görüntü dosyası okunamadı!" << std::endl;
+        return -1;
+    }
+
+   
+    cv::Mat grayOpenCV;
+    cv::cvtColor(img, grayOpenCV, cv::COLOR_BGR2GRAY);
+
+  
+    cv::Mat grayOzel = bgrToGrayOzel(img);
+
+    
+    int64_t toplamHata = 0;
+    int maksFark = 0;
+    int farkliPikselSayisi = 0;
+    int toplamPiksel = img.rows * img.cols;
+
+    for (int i = 0; i < img.rows; ++i) {
+        const uchar* ptrCV   = grayOpenCV.ptr<uchar>(i);
+        const uchar* ptrOzel = grayOzel.ptr<uchar>(i);
+
+        for (int j = 0; j < img.cols; ++j) {
+            int fark = std::abs(static_cast<int>(ptrCV[j]) - static_cast<int>(ptrOzel[j]));
+            toplamHata += fark;
+
+            if (fark > 0) {
+                farkliPikselSayisi++;
+            }
+            if (fark > maksFark) {
+                maksFark = fark;
+            }
+        }
+    }
+
+    double ortalamaHata = static_cast<double>(toplamHata) / toplamPiksel;
+
+    // Sonuçları konsola raporlama
+    std::cout << "================== HATA RAPORU ==================" << std::endl;
+    std::cout << "Görsel Boyutları           : " << img.cols << " x " << img.rows << std::endl;
+    std::cout << "Toplam Piksel Sayısı       : " << toplamPiksel << std::endl;
+    std::cout << "Toplam Mutlak Hata (SAD)   : " << toplamHata << std::endl;
+    std::cout << "Ortalama Mutlak Hata (MAE) : " << ortalamaHata << std::endl;
+    std::cout << "Maksimum Fark              : " << maksFark << std::endl;
+    std::cout << "Farklı Değerdeki Pikseller : " << farkliPikselSayisi 
+              << " (%" << (100.0 * farkliPikselSayisi / toplamPiksel) << ")" << std::endl;
+    std::cout << "=================================================" << std::endl;
+ 
+    cv::imshow("OpenCV cvtColor", grayOpenCV);
+    cv::imshow("Ozel bgrToGray", grayOzel);
+
+    cv::waitKey(0);
+    return 0;
+}
+
+================== HATA RAPORU ==================
+Görsel Boyutları           : 15360 x 8640
+Toplam Piksel Sayısı       : 132710400
+Toplam Mutlak Hata (SAD)   : 554
+Ortalama Mutlak Hata (MAE) : 4.1745e-06
+Maksimum Fark              : 1
+Farklı Değerdeki Pikseller : 554 (%0.00041745)
+=================================================
