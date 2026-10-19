@@ -1,0 +1,95 @@
+%%writefile main.cpp
+#include <opencv2/opencv.hpp>
+#include <iostream>
+#include <vector>
+#include <algorithm>
+
+
+std::vector<int> ozelCalcHist(const cv::Mat& tekKanal) {
+  
+    std::vector<int> hist(256, 0);
+
+    
+    for (int satir = 0; satir < tekKanal.rows; ++satir) {
+        const uchar* ptr = tekKanal.ptr<uchar>(satir);
+        for (int sutun = 0; sutun < tekKanal.cols; ++sutun) {
+            hist[ptr[sutun]]++;
+        }
+    }
+
+    return hist;
+}
+
+
+cv::Mat histogramCiz(const std::vector<int>& hist, const cv::Scalar& cizgiRengi, const std::string& baslik) {
+    int histW = 512, histH = 400;
+    int binW = cvRound((double)histW / 256);
+
+   
+    cv::Mat histResim(histH, histW, CV_8UC3, cv::Scalar(255, 255, 255));
+int maxDeger = *std::max_element(hist.begin(), hist.end());
+
+    std::vector<int> normHist(256);
+    for (int i = 0; i < 256; ++i) {
+        normHist[i] = cvRound(((double)hist[i] / maxDeger) * (histH - 50));
+    }
+
+   
+    for (int i = 1; i < 256; ++i) {
+        cv::line(histResim,
+                 cv::Point(binW * (i - 1), histH - normHist[i - 1] - 10),
+                 cv::Point(binW * i, histH - normHist[i] - 10),
+                 cizgiRengi, 2, cv::LINE_AA);
+    }
+
+    
+    cv::putText(histResim, baslik, cv::Point(20, 30), 
+                cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(50, 50, 50), 2);
+
+    return histResim;
+}
+
+int main() {
+
+    cv::Mat resim = cv::imread("image1.jpg");
+
+    if (resim.empty()) {
+        std::cerr << "Görsel yüklenemedi! Dosya yolunu kontrol ediniz." << std::endl;
+        return -1;
+    }
+
+   
+    std::vector<cv::Mat> bgrKanallari;
+    cv::split(resim, bgrKanallari);
+
+ 
+    std::vector<int> histMavi   = ozelCalcHist(bgrKanallari[0]);
+    std::vector<int> histYesil  = ozelCalcHist(bgrKanallari[1]);
+    std::vector<int> histKirmizi = ozelCalcHist(bgrKanallari[2]);
+
+   
+    auto pikMavi = std::max_element(histMavi.begin(), histMavi.end());
+    auto pikYesil = std::max_element(histYesil.begin(), histYesil.end());
+    auto pikKirmizi = std::max_element(histKirmizi.begin(), histKirmizi.end());
+
+    std::cout << "Mavi Zirve Piksel: " << std::distance(histMavi.begin(), pikMavi) 
+              << " (" << *pikMavi << " piksel)" << std::endl;
+    std::cout << "Yesil Zirve Piksel: " << std::distance(histYesil.begin(), pikYesil) 
+              << " (" << *pikYesil << " piksel)" << std::endl;
+    std::cout << "Kirmizi Zirve Piksel: " << std::distance(histKirmizi.begin(), pikKirmizi) 
+              << " (" << *pikKirmizi << " piksel)" << std::endl;
+
+ 
+    cv::Mat cizimMavi   = histogramCiz(histMavi, cv::Scalar(255, 0, 0), "Mavi (Blue) Kanali");
+    cv::Mat cizimYesil  = histogramCiz(histYesil, cv::Scalar(0, 180, 0), "Yesil (Green) Kanali");
+    cv::Mat cizimKirmizi = histogramCiz(histKirmizi, cv::Scalar(0, 0, 255), "Kirmizi (Red) Kanali");
+
+
+    cv::imshow("Orijinal Resim", resim);
+    cv::imshow("Mavi Histogram", cizimMavi);
+    cv::imshow("Yesil Histogram", cizimYesil);
+    cv::imshow("Kirmizi Histogram", cizimKirmizi);
+
+    cv::waitKey(0);
+    return 0;
+}
