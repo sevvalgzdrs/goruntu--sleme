@@ -1,0 +1,208 @@
+%%writefile canny_main.cpp
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <fstream>
+#include <string>
+#include <sstream>
+
+using namespace std;
+
+vector<vector<double>> gaussianBlur(const vector<vector<uint8_t>>& image, int gnslk, int boy) {
+    vector<vector<double>> blurred(boy, vector<double>(gnslk, 0.0));
+
+    const double kernel[5][5] = {
+        { 2,  4,  5,  4, 2 },
+        { 4,  9, 12,  9, 4 },
+        { 5, 12, 15, 12, 5 },
+        { 4,  9, 12,  9, 4 },
+        { 2,  4,  5,  4, 2 }
+    };
+    const double kernelSum = 159.0;
+
+    for (int y = 2; y < boy - 2; ++y) {
+        for (int x = 2; x < gnslk - 2; ++x) {
+            double sum = 0.0;
+            for (int ky = -2; ky <= 2; ++ky) {
+                for (int kx = -2; kx <= 2; ++kx) {
+                    sum += image[y + ky][x + kx] * kernel[ky + 2][kx + 2];
+                }
+            }
+            blurred[y][x] = sum / kernelSum;
+        }
+    }
+    return blurred;
+}
+
+void sobelGradients(const vector<vector<double>>& image, int gnslk, int boy,
+                    vector<vector<double>>& siddet, vector<vector<double>>& yon) {
+    siddet.assign(boy, vector<double>(gnslk, 0.0));
+    yon.assign(boy, vector<double>(gnslk, 0.0));
+
+    const int Gx[3][3] = {
+        { -1,  0,  1 },
+        { -2,  0,  2 },
+        { -1,  0,  1 }
+    };
+
+    const int Gy[3][3] = {
+        { -1, -2, -1 },
+        {  0,  0,  0 },
+        {  1,  2,  1 }
+    };
+
+    for (int y = 1; y < boy - 1; ++y) {
+        for (int x = 1; x < gnslk - 1; ++x) {
+            double sumX = 0.0;
+            double sumY = 0.0;
+
+            for (int ky = -1; ky <= 1; ++ky) {
+                for (int kx = -1; kx <= 1; ++kx) {
+                    double val = image[y + ky][x + kx];
+                    sumX += val * Gx[ky + 1][kx + 1];
+                    sumY += val * Gy[ky + 1][kx + 1];
+                }
+            }
+
+            siddet[y][x] = std::sqrt(sumX * sumX + sumY * sumY);
+            double angle = std::atan2(sumY, sumX) * 180.0 / M_PI;
+            if (angle < 0) angle += 180.0;
+            yon[y][x] = angle;
+        }
+    }
+}
+
+vector<vector<double>> nonMaximumSuppression(const vector<vector<double>>& siddet,const vector<vector<double>>& yon, int gnslk, int boy) {
+    vector<vector<double>> nms(boy, vector<double>(gnslk, 0.0));
+
+    for (int y = 1; y < boy - 1; ++y) {
+        for (int x = 1; x < gnslk - 1; ++x) {
+            double angle = yon[y][x];
+            double mag = siddet[y][x];
+            double p1 = 0.0, p2 = 0.0;
+
+            if ((angle >= 0 && angle < 22.5) || (angle >= 157.5 && angle <= 180)) {
+                p1 = siddet[y][x + 1];
+                p2 = siddet[y][x - 1];
+            }
+          
+            else if (angle >= 22.5 && angle < 67.5) {
+                p1 = siddet[y - 1][x + 1];
+                p2 = siddet[y + 1][x - 1];
+            }
+           
+            else if (angle >= 67.5 && angle < 112.5) {
+                p1 = siddet[y - 1][x];
+                p2 = siddet[y + 1][x];
+            }
+       
+            else if (angle >= 112.5 && angle < 157.5) {
+                p1 = siddet[y - 1][x - 1];
+                p2 = siddet[y + 1][x + 1];
+            }
+
+            if (mag >= p1 && mag >= p2) {
+                nms[y][x] = mag;
+            } else {
+                nms[y][x] = 0.0;
+            }
+        }
+    }
+    return nms;
+}
+
+vector<vector<uint8_t>> hysteresisThreshold(const vector<vector<double>>& nms,int gnslk, int boy,double lowThreshold, double highThreshold) {
+    vector<vector<uint8_t>> edges(boy, vector<uint8_t>(gnslk, 0));
+
+    const uint8_t STR = 255;
+    const uint8_t WEAK = 75;
+
+    
+    for (int y = 0; y < boy; ++y) {
+        for (int x = 0; x < gnslk; ++x) {
+            if (nms[y][x] >= highThreshold) {
+                edges[y][x] = STR;
+            } else if (nms[y][x] >= lowThreshold) {
+                edges[y][x] = WEAK;
+            }
+        }
+    }
+
+    
+    for (int y = 1; y < boy - 1; ++y) {
+        for (int x = 1; x < gnslk - 1; ++x) {
+            if (edges[y][x] == WEAK) {
+                bool conStrong = false;
+                for (int ky = -1; ky <= 1 && !conStrong; ++ky) {
+                    for (int kx = -1; kx <= 1; ++kx) {
+                        if (edges[y + ky][x + kx] == STR) {
+                            conStrong = true;
+                            break;
+                        }
+                    }
+                }
+                edges[y][x] = conStrong ? STR : 0;
+            }
+        }
+    }
+
+    for (int y = 0; y < boy; ++y) {
+        for (int x = 0; x < gnslk; ++x) {
+            if (edges[y][x] != STR) {
+                edges[y][x] = 0;
+            }
+        }
+    }
+
+    return edges;
+}
+
+void savePGM(const string& filename, const vector<vector<uint8_t>>& image, int gnslk, int boy) {
+    ofstream out(filename);
+    if (!out.is_open()) return;
+
+    out << "P2\n";
+    out << gnslk << " " << boy << "\n";
+    out << "255\n";
+
+    for (int y = 0; y < boy; ++y) {
+        for (int x = 0; x < gnslk; ++x) {
+            out << static_cast<int>(image[y][x]) << " ";
+        }
+        out << "\n";
+    }
+    out.close();
+}
+
+int main() {
+   
+    int gnslk = 120;
+    int boy = 120;
+    vector<vector<uint8_t>> image(boy, vector<uint8_t>(gnslk, 0));
+
+   
+    for (int y = 30; y < 90; ++y) {
+        for (int x = 30; x < 90; ++x) {
+            image[y][x] = 200;
+        }
+    }
+
+    vector<vector<double>> blurred = gaussianBlur(image, gnslk, boy);
+
+    
+    vector<vector<double>> siddet, yon;
+    sobelGradients(blurred, gnslk, boy, siddet, yon);
+
+    
+    vector<vector<double>> nms = nonMaximumSuppression(siddet, yon, gnslk, boy);
+
+    double lowThresh = 40.0;
+    double highThresh = 90.0;
+    vector<vector<uint8_t>> edges = hysteresisThreshold(nms, gnslk, boy, lowThresh, highThresh);
+
+
+    savePGM("edges_output.pgm", edges, gnslk, boy);
+    cout << "Kenar algilama tamamlandi. 'edges_output.pgm' dosyasina kaydedildi." << endl;
+
+    return 0;
+}
