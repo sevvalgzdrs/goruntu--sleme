@@ -1,0 +1,78 @@
+%%writefile cv2.HoughLines.cpp
+#include <opencv2/opencv.hpp>
+#include <vector>
+#include <cmath>
+#include <iostream>
+
+void customHoughLines(const cv::Mat& edgeImg, cv::Mat& outImg, int threshold) {
+    int rows = edgeImg.rows;
+    int cols = edgeImg.cols;
+    
+ 
+    int maxRho = static_cast<int>(std::hypot(rows, cols));
+    int numTheta = 180; // 0..179 derece
+    
+   
+    std::vector<double> cosTable(numTheta), sinTable(numTheta);
+    for (int t = 0; t < numTheta; ++t) {
+        double rad = t * CV_PI / 180.0;
+        cosTable[t] = std::cos(rad);
+        sinTable[t] = std::sin(rad);
+    }
+
+   
+    int rhoBins = 2 * maxRho + 1;
+    cv::Mat accumulator = cv::Mat::zeros(rhoBins, numTheta, CV_32SC1);
+
+   
+    for (int y = 0; y < rows; ++y) {
+        const uchar* ptr = edgeImg.ptr<uchar>(y);
+        for (int x = 0; x < cols; ++x) {
+            if (ptr[x] > 0) { // Kenar pikseli
+                for (int t = 0; t < numTheta; ++t) {
+                    int rho = static_cast<int>(std::round(x * cosTable[t] + y * sinTable[t]));
+                    int rhoIdx = rho + maxRho; // Negatif indeksleri kaydır
+                    accumulator.at<int>(rhoIdx, t)++;
+                }
+            }
+        }
+    }
+
+   
+    cv::Mat accVis;
+    double maxVal;
+    cv::minMaxLoc(accumulator, nullptr, &maxVal);
+    accumulator.convertTo(accVis, CV_8UC1, 255.0 / maxVal);
+    cv::imwrite("accumulator_lines.jpg", accVis);
+
+  
+    for (int r = 0; r < rhoBins; ++r) {
+        for (int t = 0; t < numTheta; ++t) {
+            if (accumulator.at<int>(r, t) >= threshold) {
+                int rho = r - maxRho;
+                double a = cosTable[t], b = sinTable[t];
+                double x0 = a * rho, y0 = b * rho;
+                
+                cv::Point pt1(cvRound(x0 + 1000 * (-b)), cvRound(y0 + 1000 * (a)));
+                cv::Point pt2(cvRound(x0 - 1000 * (-b)), cvRound(y0 - 1000 * (a)));
+                cv::line(outImg, pt1, pt2, cv::Scalar(255, 0, 0), 2); // Mavi
+            }
+        }
+    }
+}
+
+int main() {
+    cv::Mat src = cv::imread("input.jpg");
+    if (src.empty()) return -1;
+
+    cv::Mat gray, edges;
+    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+    cv::Canny(gray, edges, 50, 150);
+    cv::medianBlur(edges, edges, 3);
+
+    cv::Mat result = src.clone();
+    customHoughLines(edges, result, 120);
+
+    cv::imwrite("custom_hough_lines_result.jpg", result);
+    return 0;
+}
