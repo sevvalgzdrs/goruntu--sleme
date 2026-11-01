@@ -1,0 +1,27 @@
+%%writefile cv2.HoughLines.cpp
+#include <opencv2/opencv.hpp>
+#include <iostream>
+
+int main() {
+    cv::Mat src = cv::imread("coins.jpg");
+    if (src.empty()) return -1;
+
+    cv::Mat gray, edges;
+    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+    cv::Canny(gray, edges, 50, 150);
+    cv::medianBlur(edges, edges, 3);
+
+    std::vector<cv::Vec3f> circles;
+    cv::HoughCircles(edges, circles, cv::HOUGH_GRADIENT, 1, 30, 150, 30, 10, 100);
+
+    cv::Mat result = src.clone();
+    for (size_t i = 0; i < circles.size(); i++) {
+        cv::Point center(cvRound(circles[i][0]), cvRound(circles[i][1]));
+        int radius = cvRound(circles[i][2]);
+        cv::circle(result, center, radius, cv::Scalar(0, 255, 0), 2); // Yeşil çember
+        cv::circle(result, center, 2, cv::Scalar(0, 0, 255), 3);       // Kırmızı merkez
+    }
+
+    cv::imwrite("hough_circles.jpg", result);
+    return 0;
+}
