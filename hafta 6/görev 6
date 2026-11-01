@@ -1,0 +1,156 @@
+%%writefile hough_line_cuda.cu
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+#include <opencv2/opencv.hpp>
+
+#define CUDA_CHECK(call) \
+    do { \
+        cudaError_t err = call; \
+        if (err != cudaSuccess) { \
+            std::cerr << "CUDA Error: " << cudaGetErrorString(err) \
+                      << " at " << __FILE__ << ":" << __LINE__ << std::endl; \
+            exit(EXIT_FAILURE); \
+        } \
+    } while (0)
+
+
+__global__ void setupTrigTablesKernel(float* d_cosTable, float* d_sinTable, int numTheta) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid < numTheta) {
+        float rad = tid * (3.14159265358979323846f / 180.0f);
+        d_cosTable[tid] = cosf(rad);
+        d_sinTable[tid] = sinf(rad);
+    }
+}
+
+__global__ void houghLineVotingKernel(
+    const unsigned char* d_edgeImg, 
+    int* d_accumulator, 
+    const float* d_cosTable, 
+    const float* d_sinTable, 
+    int width, 
+    int height, 
+    int maxRho, 
+    int numTheta) 
+{
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+
+    if (x < width && y < height) {
+      
+        if (d_edgeImg[y * width + x] > 0) {
+            for (int t = 0; t < numTheta; ++t) {
+                
+                float rho = x * d_cosTable[t] + y * d_sinTable[t];
+                int rhoIdx = __float2int_rn(rho) + maxRho; // Negatif indeks kaydırma
+
+                int accIdx = rhoIdx * numTheta + t;
+               
+                atomicAdd(&d_accumulator[accIdx], 1);
+            }
+        }
+    }
+}
+
+int main() {
+   
+    std::string imageName = "depositphotos_165112148-stock-illustration-interlocking-circles-icon.jpg";
+    cv::Mat src = cv::imread(imageName);
+
+    if (src.empty()) {
+        std::cerr << "Görüntü okunamadı! Lütfen dosya yolunu kontrol edin." << std::endl;
+        return -1;
+    }
+
+    cv::Mat gray, edges;
+    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+    cv::Canny(gray, edges, 50, 150);
+    cv::medianBlur(edges, edges, 3);
+
+    int width = edges.cols;
+    int height = edges.rows;
+    int numTheta = 180; // 0..179 derece
+    int maxRho = static_cast<int>(std::hypot(width, height));
+    int rhoBins = 2 * maxRho + 1;
+    int accSize = rhoBins * numTheta;
+
+
+    unsigned char* d_edgeImg = nullptr;
+    int* d_accumulator = nullptr;
+    float *d_cosTable = nullptr, *d_sinTable = nullptr;
+
+    size_t imgBytes = width * height * sizeof(unsigned char);
+    size_t accBytes = accSize * sizeof(int);
+    size_t trigBytes = numTheta * sizeof(float);
+
+    CUDA_CHECK(cudaMalloc((void**)&d_edgeImg, imgBytes));
+    CUDA_CHECK(cudaMalloc((void**)&d_accumulator, accBytes));
+    CUDA_CHECK(cudaMalloc((void**)&d_cosTable, trigBytes));
+    CUDA_CHECK(cudaMalloc((void**)&d_sinTable, trigBytes));
+    CUDA_CHECK(cudaMemcpy(d_edgeImg, edges.data, imgBytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_accumulator, 0, accBytes));
+
+   
+    int threadsPerBlockTrig = 256;
+    int blocksPerGridTrig = (numTheta + threadsPerBlockTrig - 1) / threadsPerBlockTrig;
+    setupTrigTablesKernel<<<blocksPerGridTrig, threadsPerBlockTrig>>>(d_cosTable, d_sinTable, numTheta);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+  
+    dim3 threadsPerBlock(16, 16);
+    dim3 blocksPerGrid((width + threadsPerBlock.x - 1) / threadsPerBlock.x,
+                       (height + threadsPerBlock.y - 1) / threadsPerBlock.y);
+
+    houghLineVotingKernel<<<blocksPerGrid, threadsPerBlock>>>(
+        d_edgeImg, d_accumulator, d_cosTable, d_sinTable, width, height, maxRho, numTheta
+    );
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+   
+    std::vector<int> h_accumulator(accSize);
+    CUDA_CHECK(cudaMemcpy(h_accumulator.data(), d_accumulator, accBytes, cudaMemcpyDeviceToHost));
+
+  
+    cv::Mat accMat(rhoBins, numTheta, CV_32SC1, h_accumulator.data());
+    cv::Mat accVis;
+    double maxVal;
+    cv::minMaxLoc(accMat, nullptr, &maxVal);
+    accMat.convertTo(accVis, CV_8UC1, 255.0 / (maxVal > 0 ? maxVal : 1));
+    cv::imwrite("cuda_hough_accumulator.jpg", accVis);
+
+    
+    cv::Mat result = src.clone();
+    int threshold = 140; // İhtiyaca göre ayarlanabilir
+
+    for (int r = 0; r < rhoBins; ++r) {
+        for (int t = 0; t < numTheta; ++t) {
+            int votes = h_accumulator[r * numTheta + t];
+            if (votes >= threshold) {
+                int rho = r - maxRho;
+                double rad = t * CV_PI / 180.0;
+                double a = std::cos(rad), b = std::sin(rad);
+                double x0 = a * rho, y0 = b * rho;
+
+                cv::Point pt1(cvRound(x0 + 1000 * (-b)), cvRound(y0 + 1000 * (a)));
+                cv::Point pt2(cvRound(x0 - 1000 * (-b)), cvRound(y0 - 1000 * (a)));
+                cv::line(result, pt1, pt2, cv::Scalar(0, 0, 255), 2); // Kırmızı
+            }
+        }
+    }
+
+    cv::imwrite("cuda_hough_lines_result.jpg", result);
+    std::cout << "[BAŞARILI] CUDA Hough Line Transform tamamlandı. Çıktılar kaydedildi:\n"
+              << " - cuda_hough_accumulator.jpg\n"
+              << " - cuda_hough_lines_result.jpg" << std::endl;
+
+  
+    CUDA_CHECK(cudaFree(d_edgeImg));
+    CUDA_CHECK(cudaFree(d_accumulator));
+    CUDA_CHECK(cudaFree(d_cosTable));
+    CUDA_CHECK(cudaFree(d_sinTable));
+
+    return 0;
+}
