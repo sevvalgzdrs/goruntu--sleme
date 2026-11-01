@@ -1,0 +1,45 @@
+%%writefile cv2.HoughLines.cpp
+#include <opencv2/opencv.hpp>
+#include <iostream>
+
+int main() {
+    cv::Mat src = cv::imread("input.jpg");
+    if (src.empty()) return -1;
+
+    cv::Mat gray, blurred, edges;
+    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+    
+   
+    cv::Canny(gray, edges, 50, 150);
+    
+  
+    cv::medianBlur(edges, edges, 3);
+
+    cv::Mat resultStandard = src.clone();
+    cv::Mat resultProbabilistic = src.clone();
+
+    std::vector<cv::Vec2f> lines;
+    cv::HoughLines(edges, lines, 1, CV_PI / 180, 100);
+
+    for (size_t i = 0; i < lines.size(); i++) {
+        float rho = lines[i][0], theta = lines[i][1];
+        double a = std::cos(theta), b = std::sin(theta);
+        double x0 = a * rho, y0 = b * rho;
+        cv::Point pt1(cvRound(x0 + 1000 * (-b)), cvRound(y0 + 1000 * (a)));
+        cv::Point pt2(cvRound(x0 - 1000 * (-b)), cvRound(y0 - 1000 * (a)));
+        cv::line(resultStandard, pt1, pt2, cv::Scalar(0, 0, 255), 2); 
+    }
+
+   
+    std::vector<cv::Vec4i> linesP;
+    cv::HoughLinesP(edges, linesP, 1, CV_PI / 180, 50, 30, 10);
+
+    for (size_t i = 0; i < linesP.size(); i++) {
+        cv::Vec4i l = linesP[i];
+        cv::line(resultProbabilistic, cv::Point(l[0], l[1]), cv::Point(l[2], l[3]), cv::Scalar(0, 255, 0), 2); // Yeşil
+    }
+
+    cv::imwrite("hough_standard.jpg", resultStandard);
+    cv::imwrite("hough_probabilistic.jpg", resultProbabilistic);
+    return 0;
+}
