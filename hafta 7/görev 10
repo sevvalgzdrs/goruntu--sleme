@@ -1,0 +1,30 @@
+enum FilterType { LOW_PASS, HIGH_PASS, BAND_PASS, BAND_REJECT };
+
+cv::Mat createFrequencyFilter(cv::Size size, double d0, double w, FilterType type) {
+    cv::Mat mask = cv::Mat::zeros(size, CV_64F);
+    int cx = size.width / 2;
+    int cy = size.height / 2;
+
+    for (int u = 0; u < size.height; ++u) {
+        for (int v = 0; v < size.width; ++v) {
+            double D = std::hypot(u - cy, v - cx);
+            bool val = false;
+
+            switch (type) {
+                case LOW_PASS:    val = (D <= d0); break;
+                case HIGH_PASS:   val = (D > d0); break;
+                case BAND_PASS:   val = (D >= (d0 - w / 2.0) && D <= (d0 + w / 2.0)); break;
+                case BAND_REJECT: val = !(D >= (d0 - w / 2.0) && D <= (d0 + w / 2.0)); break;
+            }
+            mask.at<double>(u, v) = val ? 1.0 : 0.0;
+        }
+    }
+    return mask;
+}
+
+
+Görüntüye eklenen gürültüler (Gauss ve Tuz-Biber) ile orijinal resmin kenar ve parlaklık bileşenleri, 2D frekans filtreleri (low-pass, high-pass, band-pass, band-reject) uygulandığında belirgin değişiklikler gösterir:
+Düşük Geçiren Filtre (Low-Pass Filter): Frekans uzayının merkezinde yer alan düşük frekansları (DC bileşeni ve yavaş değişen parlaklık alanlarını) geçirir, dışarıdaki yüksek frekansları engeller. Gauss ve Tuz-Biber gürültüleri yüksek frekanslı ani piksel değişimleri olduğu için bu filtre gürültüyü büyük oranda temizler. Ancak resimdeki kenar geçişleri ve ince detaylar da yüksek frekans bileşeni taşıdığından kenarlar yumuşar ve görüntüde genel bir bulanıklaşma (blur) meydana gelir. Arka planın genel parlaklık düzeyi korunur.
+Yüksek Geçiren Filtre (High-Pass Filter): Düşük frekansları (DC bileşeni dahil) engeller ve yalnızca yüksek frekans bileşenlerini geçirir. Resmin ortalama parlaklığını sağlayan 0-frekans bileşeni sıfırlandığı için görüntünün genel parlaklığı kaybolur ve siyah bir arka plan elde edilir. Nesnelerin keskin kenarları, ani ton geçişleri ve yüksek frekanslı gürültü tanecikleri belirginleşerek öne çıkar. Gürültüyü temizlemek yerine gürültünün kontrastını artırarak daha görünür hale getirir.
+Bant Geçiren Filtre (Band-Pass Filter): Belirli bir iç ve dış yarıçap arasındaki frekans bandını geçirir; çok düşük ve çok yüksek frekansları bastırır. DC bileşen elendiği için genel parlaklık kaybolur. Yalnızca belirli bir kalınlık veya ölçekteki kenar geçişleri ve dokular görüntüde kalır. İnce yüksek frekanslı gürültüleri ve genel arka plan parlaklığını elerken sadece hedeflenen boyuttaki yapıları ortaya çıkarır.
+Bant Durduran Filtre (Band-Reject Filter): Belirlenen bir frekans bandını engelleyip diğer tüm frekansları (hem düşük hem yüksek) geçirir. Görüntünün DC bileşeni ve genel parlaklığı korunduğu gibi, ana kenar geçişleri de büyük ölçüde muhafaza edilir. Özellikle resim üzerine binmiş periyodik, çizgisel veya belirli bir frekans aralığına sıkışmış gürültü kalıplarını, resmin genel netliğini ve parlaklığını bozmadan doğrudan kesip atmak için en ideal filtredir.
