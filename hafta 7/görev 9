@@ -1,0 +1,24 @@
+double calculateZNCC(const cv::Mat& img1, const cv::Mat& img2) {
+    cv::Mat f1, f2;
+    img1.convertTo(f1, CV_64F);
+    img2.convertTo(f2, CV_64F);
+
+    cv::Scalar mean1 = cv::mean(f1);
+    cv::Scalar mean2 = cv::mean(f2);
+
+    f1 -= mean1[0];
+    f2 -= mean2[0];
+
+    double num = f1.dot(f2);
+    double den = std::sqrt(f1.dot(f1) * f2.dot(f2));
+
+    return (den == 0) ? 0.0 : num / den;
+}
+
+Gürültü eklenmiş resimlere ters 2D-DFT (IDFT) dönüşümü uygulandığında, frekans uzayında herhangi bir kesintiye veya filtrelemeye gitmeden yapılan dönüşüm matematiksel olarak doğrudan gürültülü görüntünün kendisine ulaşmayı sağlar. Eğer frekans uzayında gürültüyü bastırmak adına belirli frekans bileşenleri sıfırlanır ya da filtrelenirse, ters dönüşüm sonucunda elde edilen görüntü orijinal halinin tamamen aynısı olamaz; ancak gürültüsünden arındırılmış bir versiyonu elde edilir.
+Yeniden üretilen veya filtrelenen görüntünün orijinal görüntüyle olan benzerliğini ölçerken Sıfır Ortalamalı Normalize Çapraz Korelasyon (ZNCC) metriği kullanılır. ZNCC, görüntüler arasındaki parlaklık ve kontrast farklarından etkilenmeden iki görüntünün yapısal doğrusal ilişkisini -1 ile 1 arasında bir değerle ölçeklendirir. Değer 1'e yaklaştıkça görüntüler arasındaki yapısal benzerlik mükemmel seviyeye ulaşır.
+Piksel yakınlığı ve kalite ölçümünde ZNCC dışında yaygın olarak kullanılan diğer ana metrikler ve karşılaştırmaları şunlardır:
+Ortalama Kare Hata (MSE): İki görüntü arasındaki piksel değer farklarının karelerinin ortalamasını alır. Hesaplaması çok hızlı ve basittir ancak büyük farkları karesel olarak cezalandırdığından tekil gürültü piklerine aşırı duyarlıdır. İnsan görsel sisteminin algı yapısını (ışık ve kontrast toleransını) tam olarak yansıtmaz.
+Tepe Sinyal-Gürültü Oranı (PSNR): MSE değerini temel alarak logaritmik bir desibel (dB) ölçeği sunar. Sinyal işleme alanında standart kabul edilir; ancak MSE altyapılı olduğu için görüntüdeki yapısal bozulmaları veya anlam kayıplarını insan gözünün algıladığı hassasiyette değerlendiremez.
+Yapısal Benzerlik İndeksi (SSIM): Görüntüleri parlaklık, kontrast ve yapısal bilgi olmak üzere üç ayrı bileşende inceler. İnsan görsel sistemiyle en yüksek uyumu gösteren metriktir. Avantajı insan gözünün algıladığı kaliteyi çok iyi modellemesidir; dezavantajı ise matematiksel işlem karmaşıklığının ve hesaplama süresinin yüksek olmasıdır.
+ZNCC: Parlaklık veya ışık değişimlerinden etkilenmeyen yapısıyla özellikle şablon eşleme ve frekans dönüşümü sonrası yapısal doğruluğu ölçmede çok başarılıdır. Ancak SSIM kadar detaylı bir insan gözü modellemesi sunmaz.
