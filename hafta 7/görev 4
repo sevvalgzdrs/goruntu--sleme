@@ -1,73 +1,16 @@
-#include <opencv2/opencv.hpp>
-#include <vector>
-#include <cmath>
-#include <iostream>
+#include <complex>
 
-void customHoughCircles(const cv::Mat& edgeImg, cv::Mat& outImg, int minR, int maxR, int threshold) {
-    int rows = edgeImg.rows;
-    int cols = edgeImg.cols;
-    int numAngles = 360;
+typedef std::complex<double> Complex;
 
-    
-    std::vector<double> cosTable(numAngles), sinTable(numAngles);
-    for (int theta = 0; theta < numAngles; ++theta) {
-        double rad = theta * CV_PI / 180.0;
-        cosTable[theta] = std::cos(rad);
-        sinTable[theta] = std::sin(rad);
-    }
+std::vector<Complex> calculateDFT1D(const std::vector<double>& input) {
+    size_t N = input.size();
+    std::vector<Complex> X(N, 0.0);
 
-    int rSteps = maxR - minR + 1;
-
-    std::vector<std::vector<std::vector<int>>> acc(
-        rSteps, std::vector<std::vector<int>>(rows, std::vector<int>(cols, 0))
-    );
-
-   
-    for (int y = 0; y < rows; ++y) {
-        const uchar* ptr = edgeImg.ptr<uchar>(y);
-        for (int x = 0; x < cols; ++x) {
-            if (ptr[x] > 0) {
-                for (int r = minR; r <= maxR; ++r) {
-                    int rIdx = r - minR;
-                    for (int theta = 0; theta < numAngles; ++theta) {
-                        int a = cvRound(x - r * cosTable[theta]);
-                        int b = cvRound(y - r * sinTable[theta]);
-
-                        if (a >= 0 && a < cols && b >= 0 && b < rows) {
-                            acc[rIdx][b][a]++;
-                        }
-                    }
-                }
-            }
+    for (size_t k = 0; k < N; ++k) {
+        for (size_t n = 0; n < N; ++n) {
+            double angle = -2.0 * CV_PI * k * n / N;
+            X[k] += input[n] * Complex(std::cos(angle), std::sin(angle));
         }
     }
-
-   
-    for (int rIdx = 0; rIdx < rSteps; ++rIdx) {
-        int r = rIdx + minR;
-        for (int b = 0; b < rows; ++b) {
-            for (int a = 0; a < cols; ++a) {
-                if (acc[rIdx][b][a] >= threshold) {
-                    cv::circle(outImg, cv::Point(a, b), r, cv::Scalar(0, 255, 255), 2); // Sarı
-                    cv::circle(outImg, cv::Point(a, b), 2, cv::Scalar(0, 0, 255), -1);
-                }
-            }
-        }
-    }
-}
-
-int main() {
-    cv::Mat src = cv::imread("coins.jpg");
-    if (src.empty()) return -1;
-
-    cv::Mat gray, edges;
-    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
-    cv::Canny(gray, edges, 50, 150);
-    cv::medianBlur(edges, edges, 3);
-
-    cv::Mat result = src.clone();
-    customHoughCircles(edges, result, 20, 60, 160);
-
-    cv::imwrite("custom_hough_circles.jpg", result);
-    return 0;
+    return X;
 }
