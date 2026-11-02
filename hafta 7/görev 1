@@ -1,44 +1,41 @@
-#include <opencv2/opencv.hpp>
 #include <iostream>
+#include <vector>
+#include <cmath>
+#include <opencv2/opencv.hpp>
 
-int main() {
-    cv::Mat src = cv::imread("input.jpg");
-    if (src.empty()) return -1;
 
-    cv::Mat gray, blurred, edges;
-    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
+void generateSinusoid(std::vector<double>& vec, double amplitude, double frequency, double phase, double sampleRate) {
+    size_t N = vec.size();
+    for (size_t i = 0; i < N; ++i) {
+        double t = static_cast<double>(i) / sampleRate;
+        vec[i] = amplitude * std::sin(2.0 * CV_PI * frequency * t + phase);
+    }
+}
+
+
+void plotSignal(const std::vector<double>& signal, const std::string& title) {
+    int width = 800, height = 400;
+    cv::Mat canvas = cv::Mat::zeros(height, width, CV_8UC3);
     
-   
-    cv::Canny(gray, edges, 50, 150);
-   
-    cv::medianBlur(edges, edges, 3);
+    double minVal = *std::min_element(signal.begin(), signal.end());
+    double maxVal = *std::max_element(signal.begin(), signal.end());
+    double range = (maxVal - minVal == 0) ? 1.0 : (maxVal - minVal);
 
-    cv::Mat resultStandard = src.clone();
-    cv::Mat resultProbabilistic = src.clone();
+    for (size_t i = 0; i < signal.size() - 1; ++i) {
+        int x1 = static_cast<int>(i * width / signal.size());
+        int y1 = height - static_cast<int>((signal[i] - minVal) / range * (height - 40) + 20);
+        int x2 = static_cast<int>((i + 1) * width / signal.size());
+        int y2 = height - static_cast<int>((signal[i + 1] - minVal) / range * (height - 40) + 20);
 
-  
-    std::vector<cv::Vec2f> lines;
-    cv::HoughLines(edges, lines, 1, CV_PI / 180, 100);
-
-    for (size_t i = 0; i < lines.size(); i++) {
-        float rho = lines[i][0], theta = lines[i][1];
-        double a = std::cos(theta), b = std::sin(theta);
-        double x0 = a * rho, y0 = b * rho;
-        cv::Point pt1(cvRound(x0 + 1000 * (-b)), cvRound(y0 + 1000 * (a)));
-        cv::Point pt2(cvRound(x0 - 1000 * (-b)), cvRound(y0 - 1000 * (a)));
-        cv::line(resultStandard, pt1, pt2, cv::Scalar(0, 0, 255), 2); // Kırmızı
+        cv::line(canvas, cv::Point(x1, y1), cv::Point(x2, y2), cv::Scalar(0, 255, 0), 2);
     }
+    cv::imwrite(title + ".png", canvas);
+}
 
-   
-    std::vector<cv::Vec4i> linesP;
-    cv::HoughLinesP(edges, linesP, 1, CV_PI / 180, 50, 30, 10);
-
-    for (size_t i = 0; i < linesP.size(); i++) {
-        cv::Vec4i l = linesP[i];
-        cv::line(resultProbabilistic, cv::Point(l[0], l[1]), cv::Point(l[2], l[3]), cv::Scalar(0, 255, 0), 2); // Yeşil
-    }
-
-    cv::imwrite("hough_standard.jpg", resultStandard);
-    cv::imwrite("hough_probabilistic.jpg", resultProbabilistic);
+int main1() {
+    int N = 512; // 2'nin kuvveti
+    std::vector<double> signal(N);
+    generateSinusoid(signal, 10.0, 5.0, 0.0, 512.0); // A=10, f=5Hz, phase=0, Fs=512Hz
+    plotSignal(signal, "1_Clean_Sinusoid");
     return 0;
 }
