@@ -1,0 +1,29 @@
+cv::Mat calculate2DDFT(const cv::Mat& inputImg) {
+    cv::Mat gray;
+    if (inputImg.channels() == 3)
+        cv::cvtColor(inputImg, gray, cv::COLOR_BGR2GRAY);
+    else
+        gray = inputImg.clone();
+
+    gray.convertTo(gray, CV_64F);
+
+    int M = gray.rows;
+    int N = gray.cols;
+    cv::Mat complexMat(M, N, CV_64FC2);
+
+    for (int u = 0; u < M; ++u) {
+        for (int v = 0; v < N; ++v) {
+            Complex sum(0, 0);
+            for (int x = 0; x < M; ++x) {
+                for (int y = 0; y < N; ++y) {
+                    double val = gray.at<double>(x, y);
+                    double angle = -2.0 * CV_PI * ((double)u * x / M + (double)v * y / N);
+                    sum += val * Complex(std::cos(angle), std::sin(angle));
+                }
+            }
+            complexMat.at<cv::Vec2d>(u, v)[0] = sum.real();
+            complexMat.at<cv::Vec2d>(u, v)[1] = sum.imag();
+        }
+    }
+    return complexMat;
+}
