@@ -1,84 +1,17 @@
-#include <opencv2/opencv.hpp>
-#include <vector>
-#include <cmath>
-#include <iostream>
+int main5() {
+    int N = 512;
+    double Fs = 512.0;
 
-void customConcentricHoughCircles(const cv::Mat& edgeImg, cv::Mat& outImg, int minR, int maxR, int singleThreshold, int minConcentricRays) {
-    int rows = edgeImg.rows;
-    int cols = edgeImg.cols;
-    int numAngles = 360;
+    std::vector<double> sig1(N), sig2(N), sumSig(N), noisySum(N);
+    generateSinusoid(sig1, 12.0, 50.0, 0.0, Fs); // f=50Hz, A=12
+    generateSinusoid(sig2, 5.0, 30.0, 0.0, Fs);  // f=30Hz, A=5
 
-    std::vector<double> cosTable(numAngles), sinTable(numAngles);
-    for (int theta = 0; theta < numAngles; ++theta) {
-        double rad = theta * CV_PI / 180.0;
-        cosTable[theta] = std::cos(rad);
-        sinTable[theta] = std::sin(rad);
-    }
+    for (int i = 0; i < N; ++i) sumSig[i] = sig1[i] + sig2[i];
+    addNoise(sumSig, noisySum, 0.3); // %30 gürültü
 
-    int rSteps = maxR - minR + 1;
-   
-    std::vector<std::vector<std::vector<int>>> acc(
-        rSteps, std::vector<std::vector<int>>(rows, std::vector<int>(cols, 0))
-    );
+    auto dftSig1 = calculateDFT1D(sig1);
+    auto dftSig2 = calculateDFT1D(sig2);
+    auto dftSum = calculateDFT1D(noisySum);
 
-    
-    for (int y = 0; y < rows; ++y) {
-        const uchar* ptr = edgeImg.ptr<uchar>(y);
-        for (int x = 0; x < cols; ++x) {
-            if (ptr[x] > 0) {
-                for (int r = minR; r <= maxR; ++r) {
-                    int rIdx = r - minR;
-                    for (int theta = 0; theta < numAngles; ++theta) {
-                        int a = cvRound(x - r * cosTable[theta]);
-                        int b = cvRound(y - r * sinTable[theta]);
-
-                        if (a >= 0 && a < cols && b >= 0 && b < rows) {
-                            acc[rIdx][b][a]++;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    for (int b = 0; b < rows; ++b) {
-        for (int a = 0; a < cols; ++a) {
-            
-            std::vector<int> validRadiiIndices;
-            for (int rIdx = 0; rIdx < rSteps; ++rIdx) {
-                if (acc[rIdx][b][a] >= singleThreshold) {
-                    validRadiiIndices.push_back(rIdx);
-                }
-            }
-
-            
-            if (static_cast<int>(validRadiiIndices.size()) >= minConcentricRays) {
-               
-                cv::circle(outImg, cv::Point(a, b), 3, cv::Scalar(0, 0, 255), -1);
-                
-             
-                for (int rIdx : validRadiiIndices) {
-                    int radius = rIdx + minR;
-                    cv::circle(outImg, cv::Point(a, b), radius, cv::Scalar(255, 0, 255), 2); // Magenta
-                }
-            }
-        }
-    }
-}
-
-int main() {
-    cv::Mat src = cv::imread("target.jpg");
-    if (src.empty()) return -1;
-
-    cv::Mat gray, edges;
-    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
-    cv::Canny(gray, edges, 50, 150);
-    cv::medianBlur(edges, edges, 3);
-
-    cv::Mat result = src.clone();
-    
-    customConcentricHoughCircles(edges, result, 10, 100, 120, 2);
-
-    cv::imwrite("concentric_hough_circles.jpg", result);
     return 0;
 }
