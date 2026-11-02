@@ -1,27 +1,38 @@
-#include <opencv2/opencv.hpp>
-#include <iostream>
+// Gauss Filtresi
+void applyGaussianFilter1D(const std::vector<double>& input, std::vector<double>& output, int kernelSize, double sigma) {
+    int radius = kernelSize / 2;
+    std::vector<double> kernel(kernelSize);
+    double sum = 0.0;
 
-int main() {
-    cv::Mat src = cv::imread("coins.jpg");
-    if (src.empty()) return -1;
-
-    cv::Mat gray, edges;
-    cv::cvtColor(src, gray, cv::COLOR_BGR2GRAY);
-    cv::Canny(gray, edges, 50, 150);
-    cv::medianBlur(edges, edges, 3);
-
-    std::vector<cv::Vec3f> circles;
-    
-    cv::HoughCircles(edges, circles, cv::HOUGH_GRADIENT, 1, 30, 150, 30, 10, 100);
-
-    cv::Mat result = src.clone();
-    for (size_t i = 0; i < circles.size(); i++) {
-        cv::Point center(cvRound(circles[i][0]), cvRound(circles[i][1]));
-        int radius = cvRound(circles[i][2]);
-        cv::circle(result, center, radius, cv::Scalar(0, 255, 0), 2); 
-        cv::circle(result, center, 2, cv::Scalar(0, 0, 255), 3);      
+    for (int i = -radius; i <= radius; ++i) {
+        kernel[i + radius] = std::exp(-(i * i) / (2 * sigma * sigma));
+        sum += kernel[i + radius];
     }
+    for (double& k : kernel) k /= sum;
 
-    cv::imwrite("hough_circles.jpg", result);
-    return 0;
+    output.resize(input.size());
+    for (int i = 0; i < input.size(); ++i) {
+        double filtered = 0.0;
+        for (int j = -radius; j <= radius; ++j) {
+            int idx = std::clamp(i + j, 0, static_cast<int>(input.size()) - 1);
+            filtered += input[idx] * kernel[j + radius];
+        }
+        output[i] = filtered;
+    }
+}
+
+// Medyan Filtresi
+void applyMedianFilter1D(const std::vector<double>& input, std::vector<double>& output, int windowSize) {
+    int radius = windowSize / 2;
+    output.resize(input.size());
+
+    for (int i = 0; i < input.size(); ++i) {
+        std::vector<double> window;
+        for (int j = -radius; j <= radius; ++j) {
+            int idx = std::clamp(i + j, 0, static_cast<int>(input.size()) - 1);
+            window.push_back(input[idx]);
+        }
+        std::sort(window.begin(), window.end());
+        output[i] = window[window.size() / 2];
+    }
 }
