@@ -1,0 +1,17 @@
+void addGaussianNoise(const cv::Mat& src, cv::Mat& dst, double mean, double stddev) {
+    cv::Mat noise(src.size(), CV_64F);
+    cv::randn(noise, mean, stddev);
+    src.convertTo(dst, CV_64F);
+    dst += noise;
+    dst.convertTo(dst, CV_8U);
+}
+
+void addSaltAndPepperNoise(const cv::Mat& src, cv::Mat& dst, double ratio) {
+    dst = src.clone();
+    int numPixels = static_cast<int>(src.rows * src.cols * ratio);
+    for (int i = 0; i < numPixels; ++i) {
+        int r = rand() % src.rows;
+        int c = rand() % src.cols;
+        dst.at<uchar>(r, c) = (rand() % 2 == 0) ? 0 : 255;
+    }
+}
