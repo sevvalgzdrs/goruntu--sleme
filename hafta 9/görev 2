@@ -1,0 +1,26 @@
+import os
+import cv2
+import numpy as np
+
+input_path = "ornek_1000x1000.bmp"
+if not os.path.exists(input_path):
+    dummy_img = np.random.randint(0, 256, (1000, 1000, 3), dtype=np.uint8)
+    cv2.imwrite(input_path, dummy_img)
+
+renkli_resim = cv2.imread(input_path, cv2.IMREAD_COLOR)
+cv2.imshow("1000x1000 Renkli BMP", renkli_resim)
+
+gri_resim = cv2.cvtColor(renkli_resim, cv2.COLOR_BGR2GRAY)
+output_path = "gri_1000x1000.bmp"
+cv2.imwrite(output_path, gri_resim)
+
+cv2.imshow("1000x1000 Gri Tonlu BMP", gri_resim)
+cv2.waitKey(0)
+cv2.destroyAllWindows()
+
+renkli_boyut = os.path.getsize(input_path)
+gri_boyut = os.path.getsize(output_path)
+
+print(f"Renkli Resim Boyutu (3 Kanal): {renkli_boyut:,} Byte (~{renkli_boyut / (1024*1024):.2f} MB)")
+print(f"Gri Resim Boyutu (1 Kanal)   : {gri_boyut:,} Byte (~{gri_boyut / (1024*1024):.2f} MB)")
+print(f"Boyut Oranı                  : {renkli_boyut / gri_boyut:.2f} kat")
