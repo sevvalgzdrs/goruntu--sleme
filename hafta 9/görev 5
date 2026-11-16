@@ -1,0 +1,39 @@
+import cv2
+import numpy as np
+
+img_bgr = cv2.imread("insan_portre.bmp")
+B, G, R = cv2.split(img_bgr)
+
+max_rgb = np.maximum(np.maximum(R, G), B)
+min_rgb = np.minimum(np.minimum(R, G), B)
+
+maske_rgb = (
+    (R > 95) & (G > 40) & (B > 20) &
+    ((max_rgb - min_rgb) > 15) &
+    (np.abs(R.astype(int) - G.astype(int)) > 15) &
+    (R > G) & (R > B)
+)
+
+sonuc_rgb = img_bgr.copy()
+sonuc_rgb[~maske_rgb] = [0, 0, 255]  # Ten olmayan bölgeleri tam kırmızı yap (BGR)
+
+img_ycbcr = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2YCrCb) # OpenCV sırası: Y, Cr, Cb
+alt_ycbcr = np.array([0, 133, 77], dtype=np.uint8)
+ust_ycbcr = np.array([255, 173, 127], dtype=np.uint8)
+
+maske_ycbcr = cv2.inRange(img_ycbcr, alt_ycbcr, ust_ycbcr) > 0
+
+sonuc_ycbcr = img_bgr.copy()
+sonuc_ycbcr[~maske_ycbcr] = [0, 0, 255]
+img_hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+alt_hsv = np.array([0, 40, 60], dtype=np.uint8)
+ust_hsv = np.array([20, 255, 255], dtype=np.uint8)
+
+maske_hsv = cv2.inRange(img_hsv, alt_hsv, ust_hsv) > 0
+
+sonuc_hsv = img_bgr.copy()
+sonuc_hsv[~maske_hsv] = [0, 0, 255]
+
+cv2.imwrite("ten_tespiti_rgb.bmp", sonuc_rgb)
+cv2.imwrite("ten_tespiti_ycbcr.bmp", sonuc_ycbcr)
+cv2.imwrite("ten_tespiti_hsv.bmp", sonuc_hsv)
