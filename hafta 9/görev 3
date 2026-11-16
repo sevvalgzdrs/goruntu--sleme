@@ -1,0 +1,19 @@
+import time
+import cv2
+import numpy as np
+
+width, height = 7680, 4320
+img_8k_path = "resim_8k.bmp"
+
+olusturulan_8k = np.random.randint(0, 256, (height, width, 3), dtype=np.uint8)
+cv2.imwrite(img_8k_path, olusturulan_8k)
+
+acilan_8k = cv2.imread(img_8k_path, cv2.IMREAD_COLOR)
+baslangic = time.perf_counter()
+islenmis_8k = acilan_8k // 2  # Alternatif: cv2.divide(acilan_8k, 2)
+bitis = time.perf_counter()
+gecen_sure_ms = (bitis - baslangic) * 1000
+
+print(f"8K Görüntü İşleme Süresi: {gecen_sure_ms:.4f} milisaniye ({bitis - baslangic:.6f} saniye)")
+
+cv2.imwrite("resim_8k_islenmis.bmp", islenmis_8k)
