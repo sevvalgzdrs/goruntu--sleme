@@ -1,0 +1,31 @@
+import cv2
+import numpy as np
+
+def bgr_to_hsi(bgr_img):
+    img = bgr_img.astype(np.float32) / 255.0
+    B, G, R = img[:, :, 0], img[:, :, 1], img[:, :, 2]
+    I = (R + G + B) / 3.0
+    min_rgb = np.minimum(np.minimum(R, G), B)
+    S = 1.0 - (3.0 / (R + G + B + 1e-6)) * min_rgb
+
+    num = 0.5 * ((R - G) + (R - B))
+    den = np.sqrt((R - G)**2 + (R - B) * (G - B)) + 1e-6
+    theta = np.arccos(np.clip(num / den, -1.0, 1.0))
+
+    H = np.where(B <= G, theta, 2 * np.pi - theta)
+    H = H / (2 * np.pi)  # [0, 1] aralığına normalize et
+
+    hsi_uint8 = np.dstack((H * 255, S * 255, I * 255)).astype(np.uint8)
+    return hsi_uint8
+
+bgr_resim = cv2.imread("renkli_ornek.bmp", cv2.IMREAD_COLOR)
+
+hsv_resim = cv2.cvtColor(bgr_resim, cv2.COLOR_BGR2HSV)
+yuv_resim = cv2.cvtColor(bgr_resim, cv2.COLOR_BGR2YUV)
+lab_resim = cv2.cvtColor(bgr_resim, cv2.COLOR_BGR2Lab)
+hsi_resim = bgr_to_hsi(bgr_resim)
+
+cv2.imwrite("cikti_hsv.bmp", hsv_resim)
+cv2.imwrite("cikti_yuv.bmp", yuv_resim)
+cv2.imwrite("cikti_lab.bmp", lab_resim)
+cv2.imwrite("cikti_hsi.bmp", hsi_resim)
