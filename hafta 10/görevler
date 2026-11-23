@@ -1,0 +1,287 @@
+
+import os
+import sys
+import time
+
+import numpy as np
+import cv2
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+MAX_D = 64 
+LEFT_NAME = "scene1.row3.col1.ppm"   # 1st image of the zip (leftmost view)
+RIGHT_NAME = "scene1.row3.col3.ppm"  # 3rd image of the zip
+K_BLOCK = 9        # window size for own block matching
+K_SGM = 5          # window size for SGM pixel cost
+
+
+def box_sum(a, k):
+    """Sum over kxk windows centred at every pixel (edge-replicated borders).
+    Implemented with an integral image, O(1) per pixel."""
+    r = k // 2
+    p = np.pad(a.astype(np.float64), r, mode="edge")
+    ii = np.zeros((p.shape[0] + 1, p.shape[1] + 1), np.float64)
+    ii[1:, 1:] = p.cumsum(0).cumsum(1)
+    h, w = a.shape
+    s = ii[k:k + h, k:k + w] - ii[:h, k:k + w] - ii[k:k + h, :w] + ii[:h, :w]
+    return s.astype(np.float32)
+
+
+def shift_right_image(R, d):
+    """Rs[y, x] = R[y, x - d]. Pixels with x < d have no correspondence (zeros)."""
+    H, W = R.shape
+    Rs = np.zeros_like(R)
+    Rs[:, d:] = R[:, :W - d]
+    return Rs
+
+
+def timed(f, *args):
+    t0 = time.perf_counter()
+    out = f(*args)
+    return out, time.perf_counter() - t0
+
+
+def cost_sad(L, Rs, k):
+    """Sum of Absolute Differences."""
+    return box_sum(np.abs(L - Rs), k)
+
+
+def cost_ssd(L, Rs, k):
+    """Sum of Squared Differences."""
+    diff = L - Rs
+    return box_sum(diff * diff, k)
+
+
+def cost_zncc(L, Rs, k):
+    """Zero-mean Normalised Cross-Correlation, returned as 1 - ZNCC (0 best, 2 worst)."""
+    n = float(k * k)
+    mL = box_sum(L, k) / n
+    mR = box_sum(Rs, k) / n
+    vL = box_sum(L * L, k) / n - mL * mL
+    vR = box_sum(Rs * Rs, k) / n - mR * mR
+    cov = box_sum(L * Rs, k) / n - mL * mR
+    denom = np.sqrt(np.maximum(vL, 0) * np.maximum(vR, 0)) + 1e-6
+    return 1.0 - cov / denom
+
+
+COST_FUNCS = {"SAD": cost_sad, "SSD": cost_ssd, "ZNCC": cost_zncc}
+
+
+
+def block_match(L, R, max_d, k, cost_fn):
+    """For every d, compute the window cost between L(x) and R(x-d) and keep the
+    disparity with the lowest cost at each pixel."""
+    H, W = L.shape
+    best = np.full((H, W), np.inf, np.float32)
+    disp = np.zeros((H, W), np.int32)
+    for d in range(max_d):
+        Rs = shift_right_image(R, d)
+        c = cost_fn(L, Rs, k).astype(np.float32)
+        c[:, :d] = np.inf  # x - d < 0 -> impossible match
+        better = c < best
+        best[better] = c[better]
+        disp[better] = d
+    return disp, best
+
+
+
+    """C[y, x, d] = mean absolute difference over a kxk window of L(x) vs R(x-d)."""
+    H, W = L.shape
+    C = np.empty((H, W, max_d), np.float32)
+    for d in range(max_d):
+        Rs = shift_right_image(R, d)
+        c = box_sum(np.abs(L - Rs), k) / float(k * k)
+        c[:, :d] = 255.0
+        C[:, :, d] = c
+    return C
+
+
+def _step(prev, P1, P2):
+    """Transition part of the SGM recursion for one pixel.
+    prev: (N, D) aggregated costs of the predecessor pixels.
+    min( L(d), L(d-1)+P1, L(d+1)+P1, min_k L(k)+P2 ) - min_k L(k)
+    """
+    m = prev.min(axis=1, keepdims=True)
+    up = np.full_like(prev, np.inf)      # L(d+1)
+    up[:, :-1] = prev[:, 1:]
+    down = np.full_like(prev, np.inf)    # L(d-1)
+    down[:, 1:] = prev[:, :-1]
+    best = np.minimum(prev, np.minimum(up, down) + P1)  # small jumps: +P1
+    best = np.minimum(best, m + P2)                      # large jumps: +P2
+    return best - m
+
+
+def _shift_idx(W, dx):
+    """dst x receives its predecessor from src = x - dx (within the image)."""
+    if dx == 0:
+        idx = np.arange(W)
+        return idx, idx
+    if dx > 0:
+        return np.arange(1, W), np.arange(0, W - 1)
+    return np.arange(0, W - 1), np.arange(1, W)
+
+
+def aggregate_path(C, dy, dx, P1, P2):
+    """Aggregate the cost volume along one direction (dy, dx)."""
+    H, W, D = C.shape
+    La = np.empty_like(C)
+    if dy == 0:  # horizontal path: iterate over columns
+        order = range(W) if dx > 0 else range(W - 1, -1, -1)
+        for x in order:
+            px = x - dx
+            if 0 <= px < W:
+                La[:, x] = C[:, x] + _step(La[:, px], P1, P2)
+            else:
+                La[:, x] = C[:, x]
+    else:        # vertical / diagonal path: iterate over rows
+        dst, src = _shift_idx(W, dx)
+        order = range(H) if dy > 0 else range(H - 1, -1, -1)
+        for y in order:
+            py = y - dy
+            La[y] = C[y]
+            if 0 <= py < H:
+                La[y, dst] = C[y, dst] + _step(La[py, src], P1, P2)
+    return La
+
+
+DIRS8 = [(0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+
+
+def sgm(C, P1, P2, dirs=DIRS8):
+    S = np.zeros_like(C)
+    for dy, dx in dirs:
+        S += aggregate_path(C, dy, dx, P1, P2)
+    return S.argmin(axis=2).astype(np.int32)
+
+
+
+def opencv_bm(Lu8, Ru8):
+    bm = cv2.StereoBM_create(numDisparities=MAX_D, blockSize=15)
+    d, dt = timed(bm.compute, Lu8, Ru8)
+    disp = d.astype(np.float32) / 16.0  # OpenCV stores disparity * 16
+    disp[disp < 0] = np.nan
+    return disp, dt
+
+
+def opencv_sgbm(Lu8, Ru8, bs=5):
+    P1 = 8 * 1 * bs * bs   # cn = 1 (grayscale)
+    P2 = 32 * 1 * bs * bs
+    sgbm = cv2.StereoSGBM_create(
+        minDisparity=0, numDisparities=MAX_D, blockSize=bs,
+        P1=P1, P2=P2, disp12MaxDiff=1, uniquenessRatio=10,
+        speckleWindowSize=100, speckleRange=2,
+        mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
+    d, dt = timed(sgbm.compute, Lu8, Ru8)
+    disp = d.astype(np.float32) / 16.0
+    disp[disp < 0] = np.nan
+    return disp, dt
+
+
+
+def show_disp(ax, disp, title):
+    cmap = matplotlib.colormaps["jet"].copy()
+    cmap.set_bad("black")
+    m = np.ma.masked_invalid(disp.astype(np.float32))
+    im = ax.imshow(m, cmap=cmap, vmin=0, vmax=MAX_D)
+    ax.set_title(title, fontsize=10)
+    ax.axis("off")
+    return im
+
+
+def smoothness(disp):
+    """Mean |d(x) - d(x+1)| over valid horizontal neighbours. Lower = smoother."""
+    a, b = disp[:, :-1], disp[:, 1:]
+    m = np.isfinite(a) & np.isfinite(b)
+    return float(np.mean(np.abs(a[m] - b[m])))
+
+
+def row(name, disp, t, ref):
+    valid = np.isfinite(disp)
+    m = valid & np.isfinite(ref)
+    agree = float(np.mean(np.abs(disp[m] - ref[m]) <= 1.0)) if ref is not None else float("nan")
+    return (f"| {name} | {t:.3f} | {valid.mean():.1%} | {agree:.1%} | "
+            f"{smoothness(disp):.3f} |")
+
+
+def main(data_dir, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    Lu8 = cv2.imread(os.path.join(data_dir, LEFT_NAME), cv2.IMREAD_GRAYSCALE)
+    Ru8 = cv2.imread(os.path.join(data_dir, RIGHT_NAME), cv2.IMREAD_GRAYSCALE)
+    if Lu8 is None or Ru8 is None:
+        raise SystemExit("images not found")
+    L = Lu8.astype(np.float32)
+    R = Ru8.astype(np.float32)
+    H, W = L.shape
+    print(f"image size: {W}x{H}, disparity levels: {MAX_D}")
+
+    # 1. Görev
+    cv_bm, t_cvbm = opencv_bm(Lu8, Ru8)
+    cv_sgbm, t_cvsgbm = opencv_sgbm(Lu8, Ru8)
+    ref = cv_sgbm  # pseudo-reference for agreement (no ground truth for this view pair)
+
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7.5))
+    axes[0, 0].imshow(Lu8, cmap="gray"); axes[0, 0].set_title("Left (col1)"); axes[0, 0].axis("off")
+    axes[0, 1].imshow(Ru8, cmap="gray"); axes[0, 1].set_title("Right (col3)"); axes[0, 1].axis("off")
+    im = show_disp(axes[1, 0], cv_bm, f"OpenCV StereoBM ({t_cvbm:.3f}s)")
+    show_disp(axes[1, 1], cv_sgbm, f"OpenCV StereoSGBM ({t_cvsgbm:.3f}s)")
+    fig.colorbar(im, ax=axes[1, :], shrink=0.7, label="disparity (px)")
+    fig.savefig(os.path.join(out_dir, "fig1_opencv.png"), dpi=130, bbox_inches="tight")
+    plt.close(fig)
+
+    # 2. Görev
+    (own_sad_d, _), t_sad = timed(block_match, L, R, MAX_D, K_BLOCK, cost_sad)
+
+    # 3. Görev
+    results = {}
+    for name, fn in COST_FUNCS.items():
+        (d, _), t = timed(block_match, L, R, MAX_D, K_BLOCK, fn)
+        results[name] = (d.astype(np.float32), t)
+
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4.2))
+    for ax, name in zip(axes, ["SAD", "SSD", "ZNCC"]):
+        d, t = results[name]
+        im = show_disp(ax, d, f"own {name}, win {K_BLOCK}x{K_BLOCK} ({t:.2f}s)")
+    fig.colorbar(im, ax=axes, shrink=0.8, label="disparity (px)")
+    fig.savefig(os.path.join(out_dir, "fig2_cost_functions.png"), dpi=130, bbox_inches="tight")
+    plt.close(fig)
+
+    # 4. Görev
+    C, t_cv = timed(build_cost_volume, L, R, MAX_D, K_SGM)
+    sgm_d, t_sgm = timed(sgm, C, 8.0, 32.0)          # P1, P2 (per-pixel cost scale)
+    sgm_low, _ = timed(sgm, C, 2.0, 4.0)            # weak smoothness
+    sgm_high, _ = timed(sgm, C, 8.0, 128.0)         # strong smoothness
+    sgm_d = sgm_d.astype(np.float32)
+    sgm_low = sgm_low.astype(np.float32)
+    sgm_high = sgm_high.astype(np.float32)
+
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4.2))
+    show_disp(axes[0], sgm_low, "own SGM  P1=2,  P2=4 (weak)")
+    im = show_disp(axes[1], sgm_d, f"own SGM  P1=8,  P2=32 ({t_sgm:.2f}s)")
+    show_disp(axes[2], sgm_high, "own SGM  P1=8,  P2=128 (strong)")
+    fig.colorbar(im, ax=axes, shrink=0.8, label="disparity (px)")
+    fig.savefig(os.path.join(out_dir, "fig3_own_sgm.png"), dpi=130, bbox_inches="tight")
+    plt.close(fig)
+
+
+    lines = [
+        "| Method | Time (s) | Valid pixels | Agree with OpenCV SGBM (±1 px) | Smoothness mean abs(d(x)-d(x+1)) |",
+        "|---|---|---|---|---|",
+        row("OpenCV StereoBM", cv_bm, t_cvbm, ref),
+        row("OpenCV StereoSGBM", cv_sgbm, t_cvsgbm, ref),
+        row("own block match SAD", own_sad_d.astype(np.float32), t_sad, ref),
+        row("own block match SSD", results["SSD"][0], results["SSD"][1], ref),
+        row("own block match ZNCC", results["ZNCC"][0], results["ZNCC"][1], ref),
+        row("own SGM P2=32 (cost vol. +%.2fs)" % t_cv, sgm_d, t_sgm, ref),
+        row("own SGM P2=4 (weak)", sgm_low, float("nan"), ref),
+        row("own SGM P2=128 (strong)", sgm_high, float("nan"), ref),
+    ]
+    text = "\n".join(lines)
+    print(text)
+    with open(os.path.join(out_dir, "results.md"), "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2])
