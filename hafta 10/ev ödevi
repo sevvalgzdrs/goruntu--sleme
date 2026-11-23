@@ -1,0 +1,189 @@
+
+import os
+import sys
+import time
+
+import numpy as np
+import cv2
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stereo_lab as sl 
+
+K_SPARSE = 7       
+RATIO = 0.8
+EDGE_LO, EDGE_HI = 50, 150
+
+
+def detect_edges(gray_u8):
+   
+    g = cv2.GaussianBlur(gray_u8, (5, 5), 1.0)
+    return cv2.Canny(g, EDGE_LO, EDGE_HI) > 0
+
+
+def sparse_match(Lf, Rf, EL, ER, s, k=K_SPARSE, max_d=sl.MAX_D, ratio=RATIO):
+   
+    H, W = Lf.shape
+    r = k // 2
+    Lp = np.pad(Lf, r, mode="edge")
+    Rp = np.pad(Rf, r, mode="edge")
+
+    ys, xs = np.nonzero(EL)
+    n = ys.size
+    oy, ox = np.mgrid[-r:r + 1, -r:r + 1]
+    oy, ox = oy.ravel(), ox.ravel()
+
+    
+    Lw = Lp[(ys + r)[:, None] + oy[None, :], (xs + r)[:, None] + ox[None, :]]
+
+    costs = np.full((n, max_d), np.inf, np.float32)
+    for d in range(max_d):
+        xo = xs + s * d
+        inside = (xo >= 0) & (xo < W)
+        xo_c = np.clip(xo, 0, W - 1)
+        ok = inside & ER[ys, xo_c]          # candidate must be an edge pixel too
+        idx = np.nonzero(ok)[0]
+        if idx.size == 0:
+            continue
+        Rw = Rp[(ys[idx] + r)[:, None] + oy[None, :],
+                (xo_c[idx] + r)[:, None] + ox[None, :]]
+        costs[idx, d] = np.abs(Lw[idx] - Rw).mean(axis=1)
+
+    rows = np.arange(n)
+    best_d = np.argmin(costs, axis=1)
+    best = costs[rows, best_d]
+    tmp = costs.copy()
+    tmp[rows, best_d] = np.inf
+    second = tmp.min(axis=1)
+    accept = np.isfinite(best) & (best < ratio * second + 1e-3)
+
+    out = np.full((H, W), np.nan, np.float32)
+    out[ys[accept], xs[accept]] = best_d[accept]
+    return out
+
+
+def lr_check(dL, dR, s=-1):
+   
+    H, W = dL.shape
+    ys, xs = np.nonzero(np.isfinite(dL))
+    dl = dL[ys, xs].astype(np.int64)
+    xr = xs + s * dl
+    inside = (xr >= 0) & (xr < W)
+    dr = dR[ys, np.clip(xr, 0, W - 1)]
+    ok = inside & (np.abs(dl - dr) <= 1)
+    out = np.full_like(dL, np.nan)
+    out[ys[ok], xs[ok]] = dL[ys[ok], xs[ok]]
+    return out
+
+
+def show_disp(ax, disp, title):
+    return sl.show_disp(ax, disp, title)
+
+
+def main(data_dir, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    Lu8 = cv2.imread(os.path.join(data_dir, sl.LEFT_NAME), cv2.IMREAD_GRAYSCALE)
+    Ru8 = cv2.imread(os.path.join(data_dir, sl.RIGHT_NAME), cv2.IMREAD_GRAYSCALE)
+    if Lu8 is None or Ru8 is None:
+        raise SystemExit("images not found")
+    L = Lu8.astype(np.float32)
+    R = Ru8.astype(np.float32)
+    H, W = L.shape
+
+   
+    (EL, ER), t_edge = sl.timed(lambda: (detect_edges(Lu8), detect_edges(Ru8)))
+    print(f"edges: left={EL.sum()} ({EL.mean():.1%}), right={ER.sum()} ({ER.mean():.1%}), "
+          f"time={t_edge:.4f}s")
+
+  
+    t0 = time.perf_counter()
+    dL_raw = sparse_match(L, R, EL, ER, s=-1)
+    dR_raw = sparse_match(R, L, ER, EL, s=+1)
+    sp_raw_n = int(np.isfinite(dL_raw).sum())
+    sp = lr_check(dL_raw, dR_raw, s=-1)
+    t_match = time.perf_counter() - t0
+    sp_n = int(np.isfinite(sp).sum())
+    print(f"sparse: ratio-test accepted={sp_raw_n}, after LR check={sp_n} "
+          f"({sp_n / EL.sum():.1%} of left edges), time={t_match:.3f}s")
+    t_sparse = t_edge + t_match
+
+
+    cv_bm, t_bm = sl.opencv_bm(Lu8, Ru8)
+    cv_sg, t_sg = sl.opencv_sgbm(Lu8, Ru8)
+    (own_d, _), t_own = sl.timed(sl.block_match, L, R, sl.MAX_D, sl.K_BLOCK, sl.cost_sad)
+    own_sad = own_d.astype(np.float32)
+
+    def run_sgm():
+        C = sl.build_cost_volume(L, R, sl.MAX_D, sl.K_SGM)
+        return sl.sgm(C, 8.0, 32.0).astype(np.float32)
+
+    sgm_d, t_sgm = sl.timed(run_sgm)
+
+    
+    ref = cv_sg
+    S = np.isfinite(sp) & np.isfinite(ref)
+    print(f"evaluation set S: {S.sum()} pixels")
+
+    def agree(m, a):
+        v = np.abs(m[S] - a[S])
+        return float(np.mean(np.nan_to_num(v, nan=1e9) <= 1.0))
+
+    def coverage_all(m):
+        return float(np.isfinite(m).mean())
+
+    methods = [
+        ("Sparse edge stereo (Canny + SAD + LR)", sp, t_sparse),
+        ("OpenCV StereoBM (dense)", cv_bm, t_bm),
+        ("OpenCV StereoSGBM (dense, reference)", cv_sg, t_sg),
+        ("Own block match SAD 9x9 (dense)", own_sad, t_own),
+        ("Own SGM P1=8 P2=32 (dense)", sgm_d, t_sgm),
+    ]
+
+    lines = [
+        "| Method | Time (s) | Coverage of image | Agree with sparse on S (±1 px) | Agree with SGBM on S (±1 px) |",
+        "|---|---|---|---|---|",
+    ]
+    for name, m, t in methods:
+        lines.append(
+            f"| {name} | {t:.4f} | {coverage_all(m):.1%} | {agree(m, sp):.1%} | {agree(m, ref):.1%} |")
+
+  
+    n_sparse_ops = int(EL.sum()) * sl.MAX_D * K_SPARSE ** 2
+    n_dense_ops = H * W * sl.MAX_D * sl.K_SGM ** 2
+    lines += [
+        "",
+        f"Sparse: {EL.sum()} edge pixels x {sl.MAX_D} disparities (~{n_sparse_ops / 1e6:.1f}M window ops).",
+        f"Dense cost volume: {H*W} pixels x {sl.MAX_D} disparities (~{n_dense_ops / 1e6:.1f}M window ops).",
+        f"Edge pixels accepted before LR check: {sp_raw_n}, after LR check: {sp_n}.",
+        f"S (common evaluation set) = {int(S.sum())} pixels.",
+    ]
+    text = "\n".join(lines)
+    print(text)
+    with open(os.path.join(out_dir, "sparse_vs_dense.md"), "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+
+    
+    fig, axes = plt.subplots(2, 2, figsize=(10, 7.5))
+    axes[0, 0].imshow(Lu8, cmap="gray")
+    axes[0, 0].imshow(np.ma.masked_where(~EL, EL.astype(float)), cmap="autumn", alpha=0.9)
+    axes[0, 0].set_title(f"Canny edges on left ({EL.sum()} px)", fontsize=10)
+    axes[0, 0].axis("off")
+    im = show_disp(axes[0, 1], sp, f"Sparse disparity ({sp_n} px)")
+    show_disp(axes[1, 0], cv_sg, "Dense: OpenCV StereoSGBM")
+    show_disp(axes[1, 1], sgm_d, "Dense: own SGM")
+    fig.colorbar(im, ax=axes[:, :], shrink=0.6, label="disparity (px)")
+    fig.savefig(os.path.join(out_dir, "fig4_sparse_vs_dense.png"), dpi=130, bbox_inches="tight")
+    plt.close(fig)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2])
+
+
+
+Hız: Seyrek yöntem, kendi tam-yoğun SAD’imizle neredeyse aynı sürede (0.08 s / 0.07 s) çalıştı, SGM’den ~3 kat hızlı. Ama bu, seyrek yöntemin hızlı olduğu anlamına gelmiyor: kendi kodum NumPy ile disparite döngüsü içinde çalışıyor, bu yüzden dense versiyonu da vektörize edildi. Optimize OpenCV BM/SGBM ise ~3 ms’de bitiyor ve seyrek yöntemden 25 kat hızlı. Teorik iş miktarı farkı çok daha büyük: seyrek 10 318 × 64 pencere işlemi (~32M), dense hacim 110 592 × 64 (~177M) yapıyor.
+Doğruluk: Kenar piksellerinde seyrek sonuç, aynı piksellerde dense SAD ve SGM ile hemen hemen aynı uyumu veriyor (%96.3). Kenarlar nesne sınırlarına denk geldiği için bu piksellerde disparite sıçramaları olduğundan, seyrek yöntem bu sınırları doğru yakalıyor.
+Kapsam: Seyrek yöntem yalnızca %4.8 piksel verdiği için yüzey (düz bölgeler) hakkında bilgi vermiyor; derinlik haritasının tamamı için dense yöntem gerekir.
