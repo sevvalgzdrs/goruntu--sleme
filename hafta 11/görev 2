@@ -1,0 +1,150 @@
+%%writefile lbp_features.cpp
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <iomanip>
+#include <stdexcept>
+#include <string>
+#include <sys/stat.h>
+#include <vector>
+
+struct Gray {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> data; 
+};
+
+static int read_header_int(std::istream& in) {
+    std::string tok;
+    while (in >> tok) {
+        if (!tok.empty() && tok[0] == '#') {
+            std::getline(in, tok);
+            continue;
+        }
+        return std::stoi(tok);
+    }
+    throw std::runtime_error("PGM başlığı okunamadı");
+}
+
+static Gray read_pgm(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("girdi açılamadı: " + path);
+
+    std::string magic;
+    in >> magic;
+    if (magic != "P5") throw std::runtime_error("yalnızca P5 (binary PGM) desteklenir");
+
+    Gray img;
+    img.width = read_header_int(in);
+    img.height = read_header_int(in);
+    if (read_header_int(in) != 255) throw std::runtime_error("yalnızca maxval=255 desteklenir");
+    in.get();  
+
+    img.data.resize(static_cast<size_t>(img.width) * img.height);
+    in.read(reinterpret_cast<char*>(img.data.data()), static_cast<std::streamsize>(img.data.size()));
+    if (!in) throw std::runtime_error("piksel verisi okunamadı");
+    return img;
+}
+
+static void write_pgm(const std::string& path, int w, int h, const std::vector<uint8_t>& data) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("çıktı açılamadı: " + path);
+    out << "P5\n" << w << " " << h << "\n255\n";
+    out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+}
+
+static void write_hist(const std::string& path, const std::vector<double>& h) {
+    std::ofstream out(path);
+    if (!out) throw std::runtime_error("çıktı açılamadı: " + path);
+    out << std::setprecision(17);
+    for (double v : h) out << v << "\n";
+}
+
+
+static inline int reflect(int i, int size) {
+    if (size == 1) return 0;
+    const int period = 2 * (size - 1);
+    i %= period;
+    if (i < 0) i += period;
+    return (i < size) ? i : period - i;
+}
+
+
+static const int DY[8] = {-1, -1, -1, 0, 1, 1, 1, 0};
+static const int DX[8] = {-1, 0, 1, 1, 1, 0, -1, -1};
+
+
+static std::vector<int> build_uniform_table() {
+    std::vector<int> table(256, 58);
+    int label = 0;
+    for (int code = 0; code < 256; ++code) {
+        int transitions = 0;
+        for (int k = 0; k < 8; ++k) {
+            const int a = (code >> k) & 1;
+            const int b = (code >> ((k + 1) % 8)) & 1;
+            transitions += (a != b);
+        }
+        if (transitions <= 2) table[code] = label++;
+    }
+    if (label != 58) throw std::logic_error("düzgün desen sayısı 58 olmalı");
+    return table;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        std::cerr << "Kullanım: " << argv[0] << " girdi.pgm cikti_klasoru\n";
+        return 1;
+    }
+
+    try {
+        const std::string out_dir = argv[2];
+        mkdir(out_dir.c_str(), 0755);  
+
+        const Gray img = read_pgm(argv[1]);
+        const int H = img.height, W = img.width;
+        const std::vector<int> uni_table = build_uniform_table();
+
+        std::vector<uint8_t> codes(static_cast<size_t>(W) * H, 0);
+        std::vector<uint8_t> uni_map(static_cast<size_t>(W) * H, 0);
+        std::vector<double> hist256(256, 0.0);
+        std::vector<double> hist59(59, 0.0);
+
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int center = img.data[static_cast<size_t>(y) * W + x];
+                int code = 0;
+                for (int k = 0; k < 8; ++k) {
+                    const int yy = reflect(y + DY[k], H);
+                    const int xx = reflect(x + DX[k], W);
+                    const int neigh = img.data[static_cast<size_t>(yy) * W + xx];
+                    if (neigh >= center) code |= (1 << k);
+                }
+                const int u = uni_table[code];
+                codes[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>(code);
+                uni_map[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>(u * 255 / 58);
+                hist256[code] += 1.0;
+                hist59[u] += 1.0;
+            }
+        }
+
+        const double total = static_cast<double>(W) * H;
+        for (double& v : hist256) v /= total;
+        for (double& v : hist59) v /= total;
+
+        write_pgm(out_dir + "/lbp_codes.pgm", W, H, codes);
+        write_pgm(out_dir + "/lbp_uniform_map.pgm", W, H, uni_map);
+        write_hist(out_dir + "/lbp_hist_256.txt", hist256);
+        write_hist(out_dir + "/lbp_hist_uniform59.txt", hist59);
+
+        double uniform_ratio = 0.0;
+        for (int i = 0; i < 58; ++i) uniform_ratio += hist59[i];
+        std::cout << "girdi: " << argv[1] << "  boyut=" << W << "x" << H << "\n";
+        std::cout << "düzgün desen oranı: " << std::fixed << std::setprecision(3) << uniform_ratio << "\n";
+        std::cout << "çıktılar: " << out_dir << "\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Hata: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
