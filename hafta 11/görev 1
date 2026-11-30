@@ -1,0 +1,129 @@
+%%writefile histogram_mode.cpp
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+constexpr int N = 5;           
+constexpr int BINS = 8;       
+constexpr int BIN_W = 256 / BINS; 
+constexpr int SCALE = 32;     
+
+struct Gray {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> data; 
+};
+
+
+static int read_header_int(std::istream& in) {
+    std::string tok;
+    while (in >> tok) {
+        if (!tok.empty() && tok[0] == '#') {
+            std::getline(in, tok);  
+            continue;
+        }
+        return std::stoi(tok);
+    }
+    throw std::runtime_error("PGM başlığı okunamadı");
+}
+
+static Gray read_pgm(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("girdi açılamadı: " + path);
+
+    std::string magic;
+    in >> magic;
+    if (magic != "P5") throw std::runtime_error("yalnızca P5 (binary PGM) desteklenir");
+
+    Gray img;
+    img.width = read_header_int(in);
+    img.height = read_header_int(in);
+    int maxval = read_header_int(in);
+    if (maxval != 255) throw std::runtime_error("yalnızca 8-bit (maxval=255) desteklenir");
+    in.get(); 
+
+    img.data.resize(static_cast<size_t>(img.width) * img.height);
+    in.read(reinterpret_cast<char*>(img.data.data()), static_cast<std::streamsize>(img.data.size()));
+    if (!in) throw std::runtime_error("piksel verisi okunamadı");
+    return img;
+}
+
+static void write_pgm(const std::string& path, const Gray& img) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("çıktı açılamadı: " + path);
+    out << "P5\n" << img.width << " " << img.height << "\n255\n";
+    out.write(reinterpret_cast<const char*>(img.data.data()), static_cast<std::streamsize>(img.data.size()));
+}
+
+
+static inline int reflect(int i, int size) {
+    if (size == 1) return 0;
+    const int period = 2 * (size - 1);
+    i %= period;
+    if (i < 0) i += period;
+    return (i < size) ? i : period - i;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        std::cerr << "Kullanım: " << argv[0] << " girdi.pgm cikti.pgm\n";
+        return 1;
+    }
+
+    try {
+        const Gray src = read_pgm(argv[1]);
+        const int H = src.height, W = src.width;
+        const int r = N / 2;
+
+        Gray dst;
+        dst.width = W;
+        dst.height = H;
+        dst.data.assign(static_cast<size_t>(W) * H, 0);
+
+        std::vector<long long> total(BINS, 0);  
+
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+            
+                int hist[BINS] = {0};
+                for (int dy = -r; dy <= r; ++dy) {
+                    const int yy = reflect(y + dy, H);
+                    for (int dx = -r; dx <= r; ++dx) {
+                        const int xx = reflect(x + dx, W);
+                        const int v = src.data[static_cast<size_t>(yy) * W + xx];
+                        hist[v / BIN_W]++;
+                    }
+                }
+
+                
+                int best = 0;
+                for (int k = 1; k < BINS; ++k)
+                    if (hist[k] > hist[best]) best = k;
+
+                dst.data[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>(best * SCALE);
+                total[best]++;
+            }
+        }
+
+        write_pgm(argv[2], dst);
+
+        std::cout << "girdi: " << argv[1] << "  boyut=" << W << "x" << H << "\n";
+        std::cout << "n=" << N << ", sepet=" << BINS << ", çıktı = argmax_sepet * " << SCALE << "\n";
+        const double px = static_cast<double>(W) * H;
+        for (int k = 0; k < BINS; ++k) {
+            if (total[k] == 0) continue;
+            std::printf("  sepet %d (parlaklık %3d): %lld piksel (%.1f%%)\n",
+                        k, k * SCALE, total[k], 100.0 * total[k] / px);
+        }
+        std::cout << "çıktı kaydedildi: " << argv[2] << "\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Hata: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
