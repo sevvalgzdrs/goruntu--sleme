@@ -1,0 +1,350 @@
+%%writefile orb_features.cpp
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static constexpr double PI = 3.14159265358979323846;
+static constexpr int PATCH = 31;               // yama boyutu
+static constexpr int HALF = PATCH / 2;         // 15
+static constexpr int BORDER = HALF + 4;        // kenar güvenlik payı
+
+// ---------------------------------------------------------------- görüntü
+
+struct Gray {
+    int width = 0, height = 0;
+    std::vector<uint8_t> data;
+};
+
+struct Image {
+    int w = 0, h = 0;
+    std::vector<float> p;
+    Image() = default;
+    Image(int W, int H) : w(W), h(H), p(static_cast<size_t>(W) * H, 0.0f) {}
+    float at(int x, int y) const {
+        x = std::clamp(x, 0, w - 1);
+        y = std::clamp(y, 0, h - 1);
+        return p[static_cast<size_t>(y) * w + x];
+    }
+    float& ref(int x, int y) { return p[static_cast<size_t>(y) * w + x]; }
+};
+
+static std::string next_token(std::istream& in) {
+    std::string tok;
+    while (in >> tok) {
+        if (!tok.empty() && tok[0] == '#') {
+            std::getline(in, tok);
+            continue;
+        }
+        return tok;
+    }
+    throw std::runtime_error("PGM başlığı okunamadı");
+}
+
+static Gray read_pgm(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("girdi açılamadı: " + path);
+    if (next_token(in) != "P5") throw std::runtime_error("yalnızca P5 (binary PGM) desteklenir");
+    Gray g;
+    g.width = std::stoi(next_token(in));
+    g.height = std::stoi(next_token(in));
+    if (std::stoi(next_token(in)) != 255) throw std::runtime_error("yalnızca maxval=255 desteklenir");
+    in.get();
+    g.data.resize(static_cast<size_t>(g.width) * g.height);
+    in.read(reinterpret_cast<char*>(g.data.data()), static_cast<std::streamsize>(g.data.size()));
+    if (!in) throw std::runtime_error("piksel verisi okunamadı");
+    return g;
+}
+
+static Image gaussian_blur(const Image& src, double sigma) {
+    const int r = std::max(1, static_cast<int>(std::ceil(3.0 * sigma)));
+    std::vector<float> k(2 * r + 1);
+    double sum = 0.0;
+    for (int i = -r; i <= r; ++i) {
+        k[i + r] = static_cast<float>(std::exp(-(i * i) / (2.0 * sigma * sigma)));
+        sum += k[i + r];
+    }
+    for (auto& v : k) v = static_cast<float>(v / sum);
+    Image tmp(src.w, src.h), dst(src.w, src.h);
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < src.w; ++x) {
+            float s = 0;
+            for (int i = -r; i <= r; ++i) s += k[i + r] * src.at(x + i, y);
+            tmp.ref(x, y) = s;
+        }
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < src.w; ++x) {
+            float s = 0;
+            for (int i = -r; i <= r; ++i) s += k[i + r] * tmp.at(x, y + i);
+            dst.ref(x, y) = s;
+        }
+    return dst;
+}
+
+// Bilinear yeniden örnekleme
+static Image resize_bilinear(const Image& src, int nw, int nh) {
+    Image dst(nw, nh);
+    const double sx = static_cast<double>(src.w) / nw, sy = static_cast<double>(src.h) / nh;
+    for (int y = 0; y < nh; ++y)
+        for (int x = 0; x < nw; ++x) {
+            const double fx = x * sx, fy = y * sy;
+            const int x0 = static_cast<int>(std::floor(fx)), y0 = static_cast<int>(std::floor(fy));
+            const double ax = fx - x0, ay = fy - y0;
+            const double v = (1 - ax) * (1 - ay) * src.at(x0, y0) + ax * (1 - ay) * src.at(x0 + 1, y0) +
+                             (1 - ax) * ay * src.at(x0, y0 + 1) + ax * ay * src.at(x0 + 1, y0 + 1);
+            dst.ref(x, y) = static_cast<float>(v);
+        }
+    return dst;
+}
+
+// ---------------------------------------------------------------- FAST-9
+
+static const int CIRC[16][2] = {{0, -3}, {1, -3}, {2, -2}, {3, -1}, {3, 0}, {3, 1}, {2, 2}, {1, 3},
+                                {0, 3},  {-1, 3}, {-2, 2}, {-3, 1}, {-3, 0}, {-3, -1}, {-2, -2}, {-1, -3}};
+
+// Çevrede 9 ardışık piksel merkezden t'den daha parlak veya daha koyu mu? Skor: toplam fark.
+static bool fast9(const Image& im, int x, int y, float t, double& score) {
+    const float c = im.at(x, y);
+    int state[16];
+    float val[16];
+    for (int k = 0; k < 16; ++k) {
+        val[k] = im.at(x + CIRC[k][0], y + CIRC[k][1]);
+        state[k] = val[k] > c + t ? 1 : (val[k] < c - t ? -1 : 0);
+    }
+    for (int sgn : {1, -1}) {
+        int run = 0, best = 0;
+        for (int k = 0; k < 32; ++k) {
+            if (state[k % 16] == sgn) best = std::max(best, ++run);
+            else run = 0;
+        }
+        if (best >= 9) {
+            score = 0;
+            for (int k = 0; k < 16; ++k) score += std::fabs(val[k] - c);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- Harris
+
+// Harris puanı: 7x7 pencerede yapı tensörünün det - k·tr²
+static double harris_score(const Image& ix, const Image& iy, int x, int y) {
+    double a = 0, b = 0, c = 0;
+    for (int dy = -3; dy <= 3; ++dy)
+        for (int dx = -3; dx <= 3; ++dx) {
+            const double gx = ix.at(x + dx, y + dy), gy = iy.at(x + dx, y + dy);
+            a += gx * gx;
+            b += gx * gy;
+            c += gy * gy;
+        }
+    const double det = a * c - b * b, tr = a + c;
+    return det - 0.04 * tr * tr;
+}
+
+// ---------------------------------------------------------------- yönelim ve betimleyici
+
+// Yoğunluk merkezi: dairesel yama üzerinden açı (radyan)
+static double intensity_centroid_angle(const Image& im, int x, int y) {
+    double m10 = 0, m01 = 0;
+    for (int v = -HALF; v <= HALF; ++v)
+        for (int u = -HALF; u <= HALF; ++u) {
+            if (u * u + v * v > HALF * HALF) continue;
+            const double I = im.at(x + u, y + v);
+            m10 += u * I;
+            m01 += v * I;
+        }
+    return std::atan2(m01, m10);
+}
+
+struct Pair { int x1, y1, x2, y2; };
+
+// Sabit tohumlu Gauss örnekleme deseni (BRIEF-G II tarzı, öğrenilmiş tablo yerine)
+static std::vector<Pair> make_pattern() {
+    std::mt19937 rng(1234);
+    std::normal_distribution<double> nd(0.0, PATCH / 5.0);
+    auto clampi = [](double v) { return std::clamp(static_cast<int>(std::lround(v)), -HALF, HALF); };
+    std::vector<Pair> p(256);
+    for (auto& q : p) {
+        q.x1 = clampi(nd(rng));
+        q.y1 = clampi(nd(rng));
+        q.x2 = clampi(nd(rng));
+        q.y2 = clampi(nd(rng));
+    }
+    return p;
+}
+
+// rBRIEF: desen yönelime göre döndürülür, her çift için yoğunluk karşılaştırması
+static std::array<uint8_t, 32> rbrief(const Image& smooth, int x, int y, double angle,
+                                      const std::vector<Pair>& pat) {
+    const double cs = std::cos(angle), sn = std::sin(angle);
+    std::array<uint8_t, 32> out{};
+    for (size_t i = 0; i < pat.size(); ++i) {
+        const Pair& q = pat[i];
+        const int x1 = static_cast<int>(std::lround(cs * q.x1 - sn * q.y1));
+        const int y1 = static_cast<int>(std::lround(sn * q.x1 + cs * q.y1));
+        const int x2 = static_cast<int>(std::lround(cs * q.x2 - sn * q.y2));
+        const int y2 = static_cast<int>(std::lround(sn * q.x2 + cs * q.y2));
+        if (smooth.at(x + x1, y + y1) < smooth.at(x + x2, y + y2)) out[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------- görselleştirme
+
+static void draw_px(std::vector<uint8_t>& rgb, int W, int H, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const size_t i = (static_cast<size_t>(y) * W + x) * 3;
+    rgb[i] = r;
+    rgb[i + 1] = g;
+    rgb[i + 2] = b;
+}
+
+static void write_ppm(const std::string& path, int W, int H, const std::vector<uint8_t>& rgb) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("çıktı açılamadı: " + path);
+    out << "P6\n" << W << " " << H << "\n255\n";
+    out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+}
+
+// ---------------------------------------------------------------- ana akış
+
+struct Feature {
+    double x, y, size, angle, harris;
+    int level;
+    std::array<uint8_t, 32> desc;
+};
+
+int main(int argc, char** argv) {
+    if (argc < 3 || argc > 4) {
+        std::cerr << "Kullanım: " << argv[0] << " girdi.pgm cikti_klasoru [maksimum_nokta]\n";
+        return 1;
+    }
+    try {
+        const std::string out_dir = argv[2];
+        const int n_features = argc == 4 ? std::stoi(argv[3]) : 500;
+        std::filesystem::create_directories(out_dir);
+
+        const Gray g = read_pgm(argv[1]);
+        Image base(g.width, g.height);
+        for (size_t i = 0; i < g.data.size(); ++i) base.p[i] = static_cast<float>(g.data[i]);
+
+        constexpr int LEVELS = 4;
+        constexpr double SCALE = 1.2;
+        constexpr float FAST_T = 20.0f;
+        const auto pattern = make_pattern();
+
+        std::vector<Feature> feats;
+        for (int l = 0; l < LEVELS; ++l) {
+            const double s = std::pow(SCALE, l);
+            const int nw = static_cast<int>(std::lround(g.width / s));
+            const int nh = static_cast<int>(std::lround(g.height / s));
+            if (nw < 2 * BORDER + 2 || nh < 2 * BORDER + 2) break;
+            const Image im = (l == 0) ? base : resize_bilinear(base, nw, nh);
+            const Image smooth = gaussian_blur(im, 2.0);
+            const Image ix = [&] {
+                Image t(im.w, im.h);
+                for (int y = 0; y < im.h; ++y)
+                    for (int x = 0; x < im.w; ++x) t.ref(x, y) = (im.at(x + 1, y) - im.at(x - 1, y)) / 2;
+                return t;
+            }();
+            const Image iy = [&] {
+                Image t(im.w, im.h);
+                for (int y = 0; y < im.h; ++y)
+                    for (int x = 0; x < im.w; ++x) t.ref(x, y) = (im.at(x, y + 1) - im.at(x, y - 1)) / 2;
+                return t;
+            }();
+
+            // FAST skor haritası
+            std::vector<double> score(static_cast<size_t>(im.w) * im.h, 0.0);
+            std::vector<uint8_t> hit(static_cast<size_t>(im.w) * im.h, 0);
+            for (int y = BORDER; y < im.h - BORDER; ++y)
+                for (int x = BORDER; x < im.w - BORDER; ++x) {
+                    double sc = 0;
+                    if (fast9(im, x, y, FAST_T, sc)) {
+                        const size_t idx = static_cast<size_t>(y) * im.w + x;
+                        score[idx] = sc;
+                        hit[idx] = 1;
+                    }
+                }
+
+            // 3x3 yerel maksimum bastırma ve sıralama için Harris
+            for (int y = BORDER; y < im.h - BORDER; ++y)
+                for (int x = BORDER; x < im.w - BORDER; ++x) {
+                    const size_t idx = static_cast<size_t>(y) * im.w + x;
+                    if (!hit[idx]) continue;
+                    bool is_max = true;
+                    for (int dy = -1; dy <= 1 && is_max; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            const size_t j = static_cast<size_t>(y + dy) * im.w + (x + dx);
+                            if (score[j] > score[idx]) { is_max = false; break; }
+                        }
+                    if (!is_max) continue;
+
+                    const double hr = harris_score(ix, iy, x, y);
+                    Feature f{};
+                    f.x = x * s;
+                    f.y = y * s;
+                    f.size = PATCH * s;
+                    f.angle = intensity_centroid_angle(im, x, y);
+                    f.harris = hr;
+                    f.level = l;
+                    f.desc = rbrief(smooth, x, y, f.angle, pattern);
+                    feats.push_back(f);
+                }
+        }
+
+        // En yüksek Harris puanlı N nokta
+        std::sort(feats.begin(), feats.end(), [](const Feature& a, const Feature& b) { return a.harris > b.harris; });
+        if (static_cast<int>(feats.size()) > n_features) feats.resize(n_features);
+
+        // Çıktılar
+        std::ofstream kp_out(out_dir + "/orb_keypoints.txt");
+        std::ofstream d_out(out_dir + "/orb_descriptors.txt");
+        kp_out << "# x y size angle_deg harris level\n" << std::fixed << std::setprecision(4);
+        for (const auto& f : feats) {
+            kp_out << f.x << " " << f.y << " " << f.size << " " << f.angle * 180.0 / PI << " "
+                   << f.harris << " " << f.level << "\n";
+            for (uint8_t b : f.desc) {
+                d_out << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(b);
+            }
+            d_out << "\n";
+        }
+        d_out << std::dec;
+
+        // Görselleştirme
+        const int W = g.width, H = g.height;
+        std::vector<uint8_t> rgb(static_cast<size_t>(W) * H * 3);
+        for (size_t i = 0; i < g.data.size(); ++i) rgb[3 * i] = rgb[3 * i + 1] = rgb[3 * i + 2] = g.data[i];
+        for (const auto& f : feats) {
+            const double r = f.size / 2.0;
+            for (int t = 0; t < 360; ++t) {
+                const double a = t * PI / 180.0;
+                draw_px(rgb, W, H, static_cast<int>(std::round(f.x + r * std::cos(a))),
+                        static_cast<int>(std::round(f.y + r * std::sin(a))), 255, 0, 0);
+            }
+            for (double t = 0; t <= r; t += 0.5)
+                draw_px(rgb, W, H, static_cast<int>(std::round(f.x + t * std::cos(f.angle))),
+                        static_cast<int>(std::round(f.y + t * std::sin(f.angle))), 255, 255, 0);
+        }
+        write_ppm(out_dir + "/orb_keypoints.ppm", W, H, rgb);
+
+        std::cout << "girdi: " << argv[1] << "  boyut=" << W << "x" << H << "\n";
+        std::cout << "anahtar nokta sayısı: " << feats.size() << " (istenen en fazla " << n_features << ")\n";
+        std::cout << "betimleyici boyutu: 32 bayt (256 bit)\n";
+        std::cout << "çıktılar: " << out_dir << "\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Hata: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
