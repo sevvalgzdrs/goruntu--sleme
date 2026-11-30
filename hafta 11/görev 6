@@ -1,0 +1,17 @@
+FAST çok hızlı bir köşe bulucudur. Ama yalnızca nokta bulur, betimleyici üretmez. Ölçek ve dönme değişmezliği yoktur, eşik seçimine ve gürültüye duyarlıdır. Kenarlar boyunca da fazla nokta verebilir.
+
+BRIEF ikili bir betimleyicidir. Hamming mesafesiyle eşleştirme çok hızlıdır ve bellek kullanımı küçüktür. Ancak dönme ve ölçek değişmezliği yoktur, gürültüye karşı önce yumuşatma gerekir. Kendi köşe bulucusu da yoktur.
+
+ORB, FAST köşelerini ve BRIEF betimleyicisini birleştirir. Piramit ve yoğunluk merkezi ile ölçek ve dönmeye karşı bir miktar dayanıklıdır. Açık kaynaktır ve hızlıdır. SIFT’ten daha az ayırt edicidir, büyük bakış açısı ve aydınlatma değişimlerinde zayıflar. Noktalar yoğun dokularda kümelenebilir.
+
+HOG kenar yönlerinin yerel dağılımını yakalar. Şekil ve nesne tespitinde, örneğin insan tespitinde, çok iyidir. Hücre ve blok normalizasyonu aydınlatmaya karşı dayanıklılık sağlar. Ancak sabit pencere boyutu gerektirir, ölçek ve dönme değişmezliği yoktur. Boyutu yüksektir: bu çalışmada 34.596. Nokta eşleştirme için tasarlanmamıştır.
+
+SIFT ölçek ve dönme değişmezliğine sahiptir ve betimleyicisi çok ayırt edicidir. Nesne tanıma ve eşleştirmede en güvenilir yöntemlerden biridir. Hesaplaması pahalıdır. 128 float’lık betimleyici 512 bayttır, ORB’nin 32 baytına göre çok daha büyüktür.
+
+LBP çok hızlı bir doku operatörüdür. Monoton aydınlatma değişimlerine karşı dayanıklıdır ve farklı varyantları vardır. Gürültüye duyarlıdır, ölçek değişmezliği sınırlıdır. Global histogram uzamsal bilgiyi kaybeder, bu yüzden bölgesel histogram gerekebilir.
+
+Renk histogramı en basit ve en hızlı yöntemdir. Döndürme ve ölçeklemeye karşı global olarak sağlamdır. Ama uzamsal bilgi taşımaz, aydınlatmaya duyarlıdır ve doku ile şekli ayırt edemez.
+
+Kısaca: nesne tanıma ve eşleştirme için SIFT, gerçek zamanlı ve düşük kaynaklı uygulamalar için ORB, şekil ve insan tespiti için HOG, doku sınıflandırması için LBP, genel renk benzerliği için renk histogramı tercih edilir. FAST ve BRIEF tek başına çoğu zaman yeterli olmaz, genellikle bir arada kullanılır.
+
+Dikkat edilmesi gerekenler: Rapor yerleşik literatüre dayanıyor, canlı web araması yapılmadı. Renk histogramı bu çalışmadaki gri tonlamalı test resminde ölçülemedi. Test resmi sentetik olduğu için buradaki gözlemler yalnızca o resme özgü.
