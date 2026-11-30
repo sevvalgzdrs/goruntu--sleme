@@ -1,0 +1,158 @@
+%%writefile hog_features.cpp
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static constexpr int CELL = 8;
+static constexpr int BLOCK = 2;
+static constexpr int NBINS = 9;
+static constexpr double PI = 3.14159265358979323846;
+static constexpr double BIN_DEG = 180.0 / NBINS;  
+
+struct Gray {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> data;  
+};
+
+static int read_header_int(std::istream& in) {
+    std::string tok;
+    while (in >> tok) {
+        if (!tok.empty() && tok[0] == '#') {
+            std::getline(in, tok);
+            continue;
+        }
+        return std::stoi(tok);
+    }
+    throw std::runtime_error("PGM başlığı okunamadı");
+}
+
+static Gray read_pgm(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("girdi açılamadı: " + path);
+
+    std::string magic;
+    in >> magic;
+    if (magic != "P5") throw std::runtime_error("yalnızca P5 (binary PGM) desteklenir");
+
+    Gray img;
+    img.width = read_header_int(in);
+    img.height = read_header_int(in);
+    if (read_header_int(in) != 255) throw std::runtime_error("yalnızca maxval=255 desteklenir");
+    in.get();
+
+    img.data.resize(static_cast<size_t>(img.width) * img.height);
+    in.read(reinterpret_cast<char*>(img.data.data()), static_cast<std::streamsize>(img.data.size()));
+    if (!in) throw std::runtime_error("piksel verisi okunamadı");
+    return img;
+}
+
+
+static inline int reflect(int i, int size) {
+    if (size == 1) return 0;
+    const int period = 2 * (size - 1);
+    i %= period;
+    if (i < 0) i += period;
+    return (i < size) ? i : period - i;
+}
+
+static inline int wrap_bin(int b) {
+    return ((b % NBINS) + NBINS) % NBINS;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        std::cerr << "Kullanım: " << argv[0] << " girdi.pgm cikti.txt\n";
+        return 1;
+    }
+
+    try {
+        const Gray img = read_pgm(argv[1]);
+        const int H = img.height, W = img.width;
+
+       
+        std::vector<double> mag(static_cast<size_t>(W) * H), ang(static_cast<size_t>(W) * H);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const double right = img.data[static_cast<size_t>(y) * W + reflect(x + 1, W)];
+                const double left = img.data[static_cast<size_t>(y) * W + reflect(x - 1, W)];
+                const double down = img.data[static_cast<size_t>(reflect(y + 1, H)) * W + x];
+                const double up = img.data[static_cast<size_t>(reflect(y - 1, H)) * W + x];
+                const double gx = right - left;
+                const double gy = down - up;
+                const size_t idx = static_cast<size_t>(y) * W + x;
+                mag[idx] = std::hypot(gx, gy);
+                double a = std::atan2(gy, gx) * 180.0 / PI;
+                a = std::fmod(a, 180.0);
+                if (a < 0) a += 180.0;
+                ang[idx] = a;
+            }
+        }
+
+        
+        const int cy = H / CELL, cx = W / CELL;
+        std::vector<double> hists(static_cast<size_t>(cy) * cx * NBINS, 0.0);
+        for (int i = 0; i < cy; ++i) {
+            for (int j = 0; j < cx; ++j) {
+                double* h = &hists[(static_cast<size_t>(i) * cx + j) * NBINS];
+                for (int y = i * CELL; y < (i + 1) * CELL; ++y) {
+                    for (int x = j * CELL; x < (j + 1) * CELL; ++x) {
+                        const size_t idx = static_cast<size_t>(y) * W + x;
+                        const double m = mag[idx];
+                        const double pos = ang[idx] / BIN_DEG - 0.5;
+                        const double fl = std::floor(pos);
+                        const int lo = static_cast<int>(fl);
+                        const double w_hi = pos - fl;
+                        h[wrap_bin(lo)] += m * (1.0 - w_hi);
+                        h[wrap_bin(lo + 1)] += m * w_hi;
+                    }
+                }
+            }
+        }
+
+       
+        const int by = cy - BLOCK + 1, bx = cx - BLOCK + 1;
+        std::vector<double> feat;
+        feat.reserve(static_cast<size_t>(by) * bx * BLOCK * BLOCK * NBINS);
+        for (int i = 0; i < by; ++i) {
+            for (int j = 0; j < bx; ++j) {
+                std::vector<double> v;
+                v.reserve(BLOCK * BLOCK * NBINS);
+                for (int a = 0; a < BLOCK; ++a)
+                    for (int b = 0; b < BLOCK; ++b) {
+                        const double* h = &hists[(static_cast<size_t>(i + a) * cx + (j + b)) * NBINS];
+                        v.insert(v.end(), h, h + NBINS);
+                    }
+                double s = 0.0;
+                for (double x : v) s += x * x;
+                double n = std::sqrt(s + 1e-6);
+                for (double& x : v) x /= n;
+                for (double& x : v) if (x > 0.2) x = 0.2;  // Hys: kırp
+                s = 0.0;
+                for (double x : v) s += x * x;
+                n = std::sqrt(s + 1e-6);
+                for (double& x : v) x /= n;
+                feat.insert(feat.end(), v.begin(), v.end());
+            }
+        }
+
+        std::ofstream out(argv[2]);
+        if (!out) throw std::runtime_error("çıktı açılamadı: " + std::string(argv[2]));
+        out << std::setprecision(17);
+        for (double x : feat) out << x << "\n";
+
+        std::cout << "girdi: " << argv[1] << "  boyut=" << W << "x" << H << "\n";
+        std::cout << "hücre ızgarası: " << cy << "x" << cx << ", blok sayısı: " << by << "x" << bx << "\n";
+        std::cout << "öznitelik boyutu: " << feat.size() << "\n";
+        std::cout << "çıktı: " << argv[2] << "\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Hata: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
