@@ -1,0 +1,327 @@
+%%writefile sift_features.cpp
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+static constexpr double PI = 3.14159265358979323846;
+
+// ---------------------------------------------------------------- görüntü
+
+struct Gray {
+    int width = 0, height = 0;
+    std::vector<uint8_t> data;
+};
+
+struct Image {
+    int w = 0, h = 0;
+    std::vector<float> p;
+    Image() = default;
+    Image(int W, int H) : w(W), h(H), p(static_cast<size_t>(W) * H, 0.0f) {}
+    // Sınır dışında kenar değeri (clamp)
+    float at(int x, int y) const {
+        x = std::clamp(x, 0, w - 1);
+        y = std::clamp(y, 0, h - 1);
+        return p[static_cast<size_t>(y) * w + x];
+    }
+    float& ref(int x, int y) { return p[static_cast<size_t>(y) * w + x]; }
+};
+
+static std::string next_token(std::istream& in) {
+    std::string tok;
+    while (in >> tok) {
+        if (!tok.empty() && tok[0] == '#') {
+            std::getline(in, tok);
+            continue;
+        }
+        return tok;
+    }
+    throw std::runtime_error("PGM başlığı okunamadı");
+}
+
+static Gray read_pgm(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("girdi açılamadı: " + path);
+    if (next_token(in) != "P5") throw std::runtime_error("yalnızca P5 (binary PGM) desteklenir");
+    Gray g;
+    g.width = std::stoi(next_token(in));
+    g.height = std::stoi(next_token(in));
+    if (std::stoi(next_token(in)) != 255) throw std::runtime_error("yalnızca maxval=255 desteklenir");
+    in.get();
+    g.data.resize(static_cast<size_t>(g.width) * g.height);
+    in.read(reinterpret_cast<char*>(g.data.data()), static_cast<std::streamsize>(g.data.size()));
+    if (!in) throw std::runtime_error("piksel verisi okunamadı");
+    return g;
+}
+
+// ---------------------------------------------------------------- filtreler
+
+static Image gaussian_blur(const Image& src, double sigma) {
+    const int r = std::max(1, static_cast<int>(std::ceil(3.0 * sigma)));
+    std::vector<float> k(2 * r + 1);
+    double sum = 0.0;
+    for (int i = -r; i <= r; ++i) {
+        k[i + r] = static_cast<float>(std::exp(-(i * i) / (2.0 * sigma * sigma)));
+        sum += k[i + r];
+    }
+    for (auto& v : k) v = static_cast<float>(v / sum);
+
+    Image tmp(src.w, src.h), dst(src.w, src.h);
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < src.w; ++x) {
+            float s = 0.0f;
+            for (int i = -r; i <= r; ++i) s += k[i + r] * src.at(x + i, y);
+            tmp.ref(x, y) = s;
+        }
+    for (int y = 0; y < src.h; ++y)
+        for (int x = 0; x < src.w; ++x) {
+            float s = 0.0f;
+            for (int i = -r; i <= r; ++i) s += k[i + r] * tmp.at(x, y + i);
+            dst.ref(x, y) = s;
+        }
+    return dst;
+}
+
+// Sınırlı ve yönelimli gradyan: (büyüklük, açı [0, 2π))
+static void gradient(const Image& g, int x, int y, double& mag, double& ang) {
+    const double gx = g.at(x + 1, y) - g.at(x - 1, y);
+    const double gy = g.at(x, y + 1) - g.at(x, y - 1);
+    mag = std::hypot(gx, gy);
+    ang = std::atan2(gy, gx);
+    if (ang < 0) ang += 2 * PI;
+}
+
+// ---------------------------------------------------------------- anahtar noktalar
+
+struct Keypoint {
+    double x, y;      // orijinal görüntü koordinatları
+    double sigma;     // orijinal görüntüde ölçek
+    double angle;     // radyan [0, 2π)
+    int octave;
+    std::vector<float> desc;  // 128 boyut
+};
+
+// Yerel kenar eşiği: Hessian izinin karesi / determinant < (r+1)^2 / r
+static bool edge_ok(const Image& d, int x, int y, double r) {
+    const double dxx = d.at(x + 1, y) + d.at(x - 1, y) - 2.0 * d.at(x, y);
+    const double dyy = d.at(x, y + 1) + d.at(x, y - 1) - 2.0 * d.at(x, y);
+    const double dxy = (d.at(x + 1, y + 1) - d.at(x - 1, y + 1) - d.at(x + 1, y - 1) + d.at(x - 1, y - 1)) / 4.0;
+    const double tr = dxx + dyy;
+    const double det = dxx * dyy - dxy * dxy;
+    if (det <= 0) return false;
+    return tr * tr / det < (r + 1) * (r + 1) / r;
+}
+
+// 36 sepetlik yönelim histogramı; 0.8·max üzerindeki tüm tepeler yönelim olur
+static std::vector<double> dominant_orientations(const Image& g, int x, int y, double sigma) {
+    constexpr int NB = 36;
+    std::array<double, NB> hist{};
+    const double sw = 1.5 * sigma;
+    const int rad = static_cast<int>(std::round(3.0 * sw));
+    for (int dy = -rad; dy <= rad; ++dy)
+        for (int dx = -rad; dx <= rad; ++dx) {
+            double mag, ang;
+            gradient(g, x + dx, y + dy, mag, ang);
+            const double w = std::exp(-(dx * dx + dy * dy) / (2.0 * sw * sw));
+            const int b = std::min(NB - 1, static_cast<int>(ang / (2 * PI) * NB));
+            hist[b] += w * mag;
+        }
+    for (int it = 0; it < 6; ++it) {  // çevrel düzleştirme
+        std::array<double, NB> t{};
+        for (int i = 0; i < NB; ++i)
+            t[i] = (hist[(i + NB - 1) % NB] + hist[i] + hist[(i + 1) % NB]) / 3.0;
+        hist = t;
+    }
+    const double mx = *std::max_element(hist.begin(), hist.end());
+    std::vector<double> out;
+    for (int i = 0; i < NB; ++i) {
+        const double l = hist[(i + NB - 1) % NB], c = hist[i], r = hist[(i + 1) % NB];
+        if (c > l && c > r && c >= 0.8 * mx) {
+            const double denom = l - 2 * c + r;
+            const double off = std::fabs(denom) > 1e-12 ? 0.5 * (l - r) / denom : 0.0;
+            double a = (i + 0.5 + off) * 2 * PI / NB;
+            a = std::fmod(a, 2 * PI);
+            if (a < 0) a += 2 * PI;
+            out.push_back(a);
+        }
+    }
+    return out;
+}
+
+// 4x4x8 = 128 boyutlu betimleyici, yönelime göre döndürülmüş örnekleme
+static std::vector<float> descriptor(const Image& g, int x, int y, double sigma, double th) {
+    constexpr int D = 4, NO = 8;
+    const double cellw = 3.0 * sigma;
+    std::vector<float> hist(D * D * NO, 0.0f);
+    const double cs = std::cos(th), sn = std::sin(th);
+    const int rad = static_cast<int>(std::round(cellw * (D + 1) * 0.5 * std::sqrt(2.0)));
+    for (int dy = -rad; dy <= rad; ++dy)
+        for (int dx = -rad; dx <= rad; ++dx) {
+            const double rx = (cs * dx + sn * dy) / cellw;
+            const double ry = (-sn * dx + cs * dy) / cellw;
+            const double xb = rx + D / 2.0 - 0.5, yb = ry + D / 2.0 - 0.5;
+            if (xb <= -1 || xb >= D || yb <= -1 || yb >= D) continue;
+            double mag, ang;
+            gradient(g, x + dx, y + dy, mag, ang);
+            double rel = std::fmod(ang - th, 2 * PI);
+            if (rel < 0) rel += 2 * PI;
+            const double ob = rel / (2 * PI) * NO;
+            const double w = std::exp(-(rx * rx + ry * ry) / (2.0 * (D / 2.0) * (D / 2.0)));
+            const int xi = static_cast<int>(std::floor(xb + 0.5));
+            const int yi = static_cast<int>(std::floor(yb + 0.5));
+            if (xi < 0 || xi >= D || yi < 0 || yi >= D) continue;
+            const int oi = std::min(NO - 1, static_cast<int>(std::floor(ob)));
+            hist[(yi * D + xi) * NO + oi] += static_cast<float>(w * mag);
+        }
+    // L2 -> kırp (0.2) -> L2
+    auto l2 = [&]() {
+        double s = 0;
+        for (float v : hist) s += v * v;
+        const double n = std::sqrt(s) + 1e-7;
+        for (float& v : hist) v = static_cast<float>(v / n);
+    };
+    l2();
+    for (float& v : hist) v = std::min(v, 0.2f);
+    l2();
+    return hist;
+}
+
+// ---------------------------------------------------------------- görselleştirme
+
+static void draw_px(std::vector<uint8_t>& rgb, int W, int H, int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const size_t i = (static_cast<size_t>(y) * W + x) * 3;
+    rgb[i] = r;
+    rgb[i + 1] = g;
+    rgb[i + 2] = b;
+}
+
+static void write_ppm(const std::string& path, int W, int H, const std::vector<uint8_t>& rgb) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("çıktı açılamadı: " + path);
+    out << "P6\n" << W << " " << H << "\n255\n";
+    out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+}
+
+// ---------------------------------------------------------------- ana akış
+
+int main(int argc, char** argv) {
+    if (argc != 3) {
+        std::cerr << "Kullanım: " << argv[0] << " girdi.pgm cikti_klasoru\n";
+        return 1;
+    }
+    try {
+        const std::string out_dir = argv[2];
+        std::filesystem::create_directories(out_dir);
+
+        const Gray g = read_pgm(argv[1]);
+        Image input(g.width, g.height);
+        for (size_t i = 0; i < g.data.size(); ++i) input.p[i] = g.data[i] / 255.0f;
+
+        constexpr int OCT = 4, S = 3;
+        const double sigma0 = 1.6, k = std::pow(2.0, 1.0 / S);
+        const double contrast = 0.04 / S;   // Lowe'un kontrast eşiği ölçeklenmiş hali
+        const double edge_r = 10.0;
+
+        // Girdi ~0.5 sigma varsayımıyla sigma0'a bulanıklaştırılır
+        Image base = gaussian_blur(input, std::sqrt(std::max(sigma0 * sigma0 - 0.25, 0.01)));
+        std::vector<Keypoint> kps;
+
+        for (int o = 0; o < OCT; ++o) {
+            if (base.w < 16 || base.h < 16) break;
+            std::vector<Image> G{base};
+            for (int i = 1; i < S + 3; ++i) {
+                const double sp = sigma0 * std::pow(k, i - 1), st = sigma0 * std::pow(k, i);
+                G.push_back(gaussian_blur(G.back(), std::sqrt(st * st - sp * sp)));
+            }
+            std::vector<Image> D;
+            for (int i = 0; i < S + 2; ++i) {
+                Image d(base.w, base.h);
+                for (size_t p = 0; p < d.p.size(); ++p) d.p[p] = G[i + 1].p[p] - G[i].p[p];
+                D.push_back(std::move(d));
+            }
+
+            for (int i = 1; i <= S; ++i)
+                for (int y = 5; y < base.h - 5; ++y)
+                    for (int x = 5; x < base.w - 5; ++x) {
+                        const float v = D[i].ref(x, y);
+                        if (std::fabs(v) < contrast) continue;
+                        bool is_max = true, is_min = true;
+                        for (int dz = -1; dz <= 1 && (is_max || is_min); ++dz)
+                            for (int dy = -1; dy <= 1; ++dy)
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    if (dz == 0 && dx == 0 && dy == 0) continue;
+                                    const float n = D[i + dz].at(x + dx, y + dy);
+                                    if (v <= n) is_max = false;
+                                    if (v >= n) is_min = false;
+                                }
+                        if (!is_max && !is_min) continue;
+                        if (!edge_ok(D[i], x, y, edge_r)) continue;
+
+                        const double sig = sigma0 * std::pow(k, i);
+                        for (double th : dominant_orientations(G[i], x, y, sig)) {
+                            Keypoint kp;
+                            const double scale = 1 << o;
+                            kp.x = x * scale;
+                            kp.y = y * scale;
+                            kp.sigma = sig * scale;
+                            kp.angle = th;
+                            kp.octave = o;
+                            kp.desc = descriptor(G[i], x, y, sig, th);
+                            kps.push_back(std::move(kp));
+                        }
+                    }
+
+            // Bir sonraki oktav: ölçek 2·sigma0 olan G[S] görüntüsünün her 2. pikseli
+            Image next(base.w / 2, base.h / 2);
+            for (int y = 0; y < next.h; ++y)
+                for (int x = 0; x < next.w; ++x) next.ref(x, y) = G[S].at(2 * x, 2 * y);
+            base = std::move(next);
+        }
+
+        // Çıktılar
+        std::ofstream kp_out(out_dir + "/sift_keypoints.txt");
+        std::ofstream d_out(out_dir + "/sift_descriptors.txt");
+        kp_out << "# x y sigma angle_deg octave\n";
+        kp_out << std::fixed << std::setprecision(4);
+        d_out << std::fixed << std::setprecision(6);
+        for (const auto& kp : kps) {
+            kp_out << kp.x << " " << kp.y << " " << kp.sigma << " "
+                   << kp.angle * 180.0 / PI << " " << kp.octave << "\n";
+            for (size_t j = 0; j < kp.desc.size(); ++j) d_out << kp.desc[j] << (j + 1 < kp.desc.size() ? " " : "\n");
+        }
+
+        // Görselleştirme: gri girdi üzerine yeşil daireler ve yönelim çizgileri
+        const int W = g.width, H = g.height;
+        std::vector<uint8_t> rgb(static_cast<size_t>(W) * H * 3);
+        for (size_t i = 0; i < g.data.size(); ++i) rgb[3 * i] = rgb[3 * i + 1] = rgb[3 * i + 2] = g.data[i];
+        for (const auto& kp : kps) {
+            const double r = 2.0 * kp.sigma;   // dairenin yarıçapı
+            for (int s = 0; s < 360; ++s) {
+                const double a = s * PI / 180.0;
+                draw_px(rgb, W, H, static_cast<int>(std::round(kp.x + r * std::cos(a))),
+                        static_cast<int>(std::round(kp.y + r * std::sin(a))), 0, 255, 0);
+            }
+            for (double t = 0; t <= r; t += 0.5)
+                draw_px(rgb, W, H, static_cast<int>(std::round(kp.x + t * std::cos(kp.angle))),
+                        static_cast<int>(std::round(kp.y + t * std::sin(kp.angle))), 255, 255, 0);
+        }
+        write_ppm(out_dir + "/sift_keypoints.ppm", W, H, rgb);
+
+        std::cout << "girdi: " << argv[1] << "  boyut=" << W << "x" << H << "\n";
+        std::cout << "anahtar nokta sayısı: " << kps.size() << "\n";
+        std::cout << "betimleyici boyutu: 128\n";
+        std::cout << "çıktılar: " << out_dir << "\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Hata: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
