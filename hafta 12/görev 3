@@ -1,0 +1,195 @@
+%%writefile main.cpp
+#include "common.hpp"
+
+using Clock = std::chrono::steady_clock;
+
+double msSince(Clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+cv::Mat my_ssd(const cv::Mat& img, const cv::Mat& tpl) {
+    const int H = img.rows - tpl.rows + 1, W = img.cols - tpl.cols + 1;
+    cv::Mat out(H, W, CV_32F);
+    for (int y = 0; y < H; ++y) {
+        float* o = out.ptr<float>(y);
+        for (int x = 0; x < W; ++x) {
+            double s = 0.0;
+            for (int ty = 0; ty < tpl.rows; ++ty) {
+                const float* pi = img.ptr<float>(y + ty) + x;
+                const float* pt = tpl.ptr<float>(ty);
+                for (int tx = 0; tx < tpl.cols; ++tx) {
+                    const double d = pi[tx] - pt[tx];
+                    s += d * d;
+                }
+            }
+            o[x] = (float)s;
+        }
+    }
+    return out;
+}
+
+cv::Mat my_ncc(const cv::Mat& img, const cv::Mat& tpl) {
+    const int H = img.rows - tpl.rows + 1, W = img.cols - tpl.cols + 1;
+    const int tw = tpl.cols, th = tpl.rows, n = tw * th;
+
+    double tSum = 0.0;
+    for (int ty = 0; ty < th; ++ty)
+        for (int tx = 0; tx < tw; ++tx) tSum += tpl.at<float>(ty, tx);
+    const double tMean = tSum / n;
+    std::vector<float> tc(n);  // T - mT
+    double tVar = 0.0;
+    for (int ty = 0; ty < th; ++ty)
+        for (int tx = 0; tx < tw; ++tx) {
+            const double v = tpl.at<float>(ty, tx) - tMean;
+            tc[ty * tw + tx] = (float)v;
+            tVar += v * v;
+        }
+
+    cv::Mat out(H, W, CV_32F);
+    for (int y = 0; y < H; ++y) {
+        float* o = out.ptr<float>(y);
+        for (int x = 0; x < W; ++x) {
+            double sumI = 0.0, sumI2 = 0.0, num = 0.0;
+            for (int ty = 0; ty < th; ++ty) {
+                const float* pi = img.ptr<float>(y + ty) + x;
+                const float* pc = tc.data() + ty * tw;
+                for (int tx = 0; tx < tw; ++tx) {
+                    const double v = pi[tx];
+                    sumI += v;
+                    sumI2 += v * v;
+                    num += v * pc[tx];  
+                }
+            }
+            const double varI = sumI2 - sumI * sumI / n;
+            const double den = std::sqrt(varI * tVar);
+            o[x] = den > 1e-9 ? (float)(num / den) : 0.f;
+        }
+    }
+    return out;
+}
+
+struct MapDiff {
+    double maxAbs, meanAbs, relMax;
+};
+
+MapDiff compareMaps(const cv::Mat& mine, const cv::Mat& ref) {
+    cv::Mat d;
+    cv::absdiff(mine, ref, d);
+    double mx;
+    cv::minMaxLoc(d, nullptr, &mx);
+    const double mean = cv::mean(d)[0];
+    cv::Mat ab = cv::abs(ref);
+    double refMax;
+    cv::minMaxLoc(ab, nullptr, &refMax);
+    return {mx, mean, mx / (refMax + 1e-12)};
+}
+
+cv::Point bestLoc(const cv::Mat& map, bool minIsBest) {
+    double mn, mx;
+    cv::Point pmn, pmx;
+    cv::minMaxLoc(map, &mn, &mx, &pmn, &pmx);
+    return minIsBest ? pmn : pmx;
+}
+
+int separableCount(const cv::Mat& map, bool minIsBest, const std::vector<cv::Point>& correct,
+                   int excl = 6) {
+    cv::Mat mask(map.size(), CV_8U, cv::Scalar(255));
+    for (const auto& p : correct)
+        cv::rectangle(mask, cv::Rect(p.x - excl, p.y - excl, 2 * excl + 1, 2 * excl + 1),
+                      cv::Scalar(0), -1);
+    double mn, mx;
+    cv::minMaxLoc(map, &mn, &mx, nullptr, nullptr, mask);
+    int wins = 0;
+    for (const auto& p : correct) {
+        const float s = map.at<float>(p);
+        if (minIsBest ? (s < mn) : (s > mx)) ++wins;
+    }
+    return wins;
+}
+
+int main(int argc, char** argv) {
+    try {
+        const std::string dir = dataDir(argc, argv);
+        fs::create_directories("out");
+
+        const cv::Mat tplU8 = loadGray(dir + "/sablon_parca.png");
+        cv::Mat tplF;
+        tplU8.convertTo(tplF, CV_32F);
+
+        cv::Mat fixA;
+        loadGray(dir + "/fikstur_A.png").convertTo(fixA, CV_32F);
+
+        auto t0 = Clock::now();
+        const cv::Mat ssdMine = my_ssd(fixA, tplF);
+        const double tSsdMine = msSince(t0);
+        t0 = Clock::now();
+        cv::Mat ssdCv;
+        cv::matchTemplate(fixA, tplF, ssdCv, cv::TM_SQDIFF);
+        const double tSsdCv = msSince(t0);
+
+        t0 = Clock::now();
+        const cv::Mat nccMine = my_ncc(fixA, tplF);
+        const double tNccMine = msSince(t0);
+        t0 = Clock::now();
+        cv::Mat nccCv;
+        cv::matchTemplate(fixA, tplF, nccCv, cv::TM_CCOEFF_NORMED);
+        const double tNccCv = msSince(t0);
+
+        const MapDiff dSsd = compareMaps(ssdMine, ssdCv);
+        const MapDiff dNcc = compareMaps(nccMine, nccCv);
+        std::cout << "=== fikstur_A: kendi fonksiyonlarımız ile OpenCV karşılaştırması ===\n";
+        std::printf("my_ssd vs TM_SQDIFF        : maks|fark|=%.4g  ort|fark|=%.4g  göreli maks=%.2e  "
+                    "süre: my=%.1f ms, cv=%.1f ms\n",
+                    dSsd.maxAbs, dSsd.meanAbs, dSsd.relMax, tSsdMine, tSsdCv);
+        std::printf("my_ncc vs TM_CCOEFF_NORMED : maks|fark|=%.4g  ort|fark|=%.4g  göreli maks=%.2e  "
+                    "süre: my=%.1f ms, cv=%.1f ms\n",
+                    dNcc.maxAbs, dNcc.meanAbs, dNcc.relMax, tNccMine, tNccCv);
+
+        const cv::Mat fixBU8 = loadGray(dir + "/fikstur_B.png");
+        cv::Mat fixB;
+        fixBU8.convertTo(fixB, CV_32F);
+        const json key = loadJson(dir + "/fikstur_B_dogru_cevap.json");
+
+        std::vector<cv::Point> correct;
+        for (const auto& cell : key["cepler"]) {
+            if (cell["durum"] == "dolu" && !cell.contains("aci_derece")) {
+                const cv::Point cc = cellCenter(cell["satir"], cell["sutun"]);
+                correct.emplace_back(cc.x - tplU8.cols / 2, cc.y - tplU8.rows / 2);
+            }
+        }
+
+        cv::Mat gain(fixB.size(), CV_32F);
+        for (int x = 0; x < gain.cols; ++x)
+            gain.col(x).setTo(0.6f + 0.8f * x / (gain.cols - 1));
+        cv::Mat gradB = fixB.mul(gain);
+        cv::Mat dimB = fixB * 0.5;
+
+        struct Variant { std::string name; cv::Mat img; };
+        const std::vector<Variant> variants = {
+            {"orijinal fikstur_B", fixB},
+            {"karanlık (x0.5)", dimB},
+            {"eğimli ışık (gradyan)", gradB},
+        };
+
+        std::cout << "\n=== fikstur_B: aydınlatma deneyi (doğru cep sayısı = " << correct.size() << ") ===\n";
+        std::cout << "Varyant                    | yöntem | ayrılabilen doğru cep | global en iyi konum\n";
+        for (const auto& v : variants) {
+            const cv::Mat ssd = my_ssd(v.img, tplF);
+            const cv::Mat ncc = my_ncc(v.img, tplF);
+
+            const int winSsd = separableCount(ssd, true, correct);
+            const int winNcc = separableCount(ncc, false, correct);
+            const cv::Point gS = bestLoc(ssd, true), gN = bestLoc(ncc, false);
+            std::printf("%-26s | SSD    | %2d / %zu               | (%d,%d)\n", v.name.c_str(), winSsd,
+                        correct.size(), gS.x, gS.y);
+            std::printf("%-26s | NCC    | %2d / %zu               | (%d,%d)\n", "", winNcc,
+                        correct.size(), gN.x, gN.y);
+        }
+        std::cout << "\nNot: 'ayrılabilen doğru cep' = doğru cebin skoru, doğru olmayan tüm konumların "
+                     "en iyi skorunu geçen cep sayısı (SSD'de küçük=iyi, NCC'de büyük=iyi).\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Hata: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
