@@ -1,0 +1,155 @@
+%%writefile main.cpp
+#include "common.hpp"
+
+struct CellResult {
+    int row, col;
+    std::string state;
+    float score;
+    int angle;
+    double holeRatio;
+};
+
+
+std::vector<Detection> gatherCandidates(const cv::Mat& gray, const cv::Mat& tpl, float minThr) {
+    std::vector<Detection> cands;
+    for (int a = -180; a < 180; a += 2) {
+        const cv::Mat rt = rotateTemplate(tpl, a);
+        cv::Mat res;
+        cv::matchTemplate(gray, rt, res, cv::TM_CCOEFF_NORMED);
+        collectPeaks(res, rt.size(), minThr, a, cands);
+    }
+    return cands;
+}
+
+std::vector<Detection> filterAndNms(const std::vector<Detection>& cands, float thr) {
+    std::vector<Detection> f;
+    for (const auto& d : cands)
+        if (d.score >= thr) f.push_back(d);
+    return nms(f, thr, 0.3f);
+}
+
+std::vector<CellResult> classifyCells(const cv::Mat& gray, const std::vector<Detection>& dets,
+                                      double tplHole) {
+    std::vector<CellResult> out;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 6; ++c) {
+            const cv::Point cc = cellCenter(r, c);
+            const Detection* best = nullptr;
+            for (const auto& d : dets) {
+                const cv::Point2f p = d.center();
+                if (std::hypot(p.x - cc.x, p.y - cc.y) < 25 && (!best || d.score > best->score))
+                    best = &d;
+            }
+            CellResult cr{r, c, "boş", 0.f, 0, 0.0};
+            if (best) {
+                cr.score = best->score;
+                cr.angle = normAngle(best->angle);
+                cr.holeRatio = holeContrast(gray, cc) / tplHole;
+                if (std::abs(cr.angle) > 3)
+                    cr.state = "ters/eğik";  // 3 dereceden fazla dönük
+                else if (cr.holeRatio < 0.5)
+                    cr.state = "kusurlu";  // merkez deliği yok
+                else
+                    cr.state = "doğru";
+            }
+            out.push_back(cr);
+        }
+    }
+    return out;
+}
+
+std::string keyState(const json& key, int r, int c) {
+    const json* cell = findCell(key, r, c);
+    const std::string d = (*cell)["durum"].get<std::string>();
+    if (d == "dolu") return cell->contains("aci_derece") ? "ters/eğik" : "doğru";
+    if (d == "bos") return "boş";
+    return d;  // kusurlu
+}
+
+cv::Scalar stateColor(const std::string& s) {
+    if (s == "doğru") return cv::Scalar(0, 200, 0);
+    if (s == "ters/eğik") return cv::Scalar(0, 200, 255);
+    if (s == "kusurlu") return cv::Scalar(0, 0, 255);
+    return cv::Scalar(160, 160, 160);
+}
+
+int compareWithKey(const json& key, const std::vector<CellResult>& cells, bool verbose) {
+    int ok = 0;
+    for (const auto& cr : cells) {
+        const std::string expected = keyState(key, cr.row, cr.col);
+        if (cr.state == expected) {
+            ++ok;
+        } else if (verbose) {
+            std::cout << "  yanlış cep (" << cr.row << "," << cr.col << "): bulunan='" << cr.state
+                      << "' beklenen='" << expected << "'\n";
+        }
+    }
+    return ok;
+}
+
+void drawResult(const cv::Mat& base, const json& key, const std::vector<CellResult>& cells,
+                const std::string& outPath) {
+    cv::Mat img = base.clone();
+    for (const auto& cr : cells) {
+        const cv::Point cc = cellCenter(cr.row, cr.col);
+        const std::string expected = keyState(key, cr.row, cr.col);
+        cv::circle(img, cc, 38, stateColor(cr.state), 3);
+        if (cr.state != expected) cv::circle(img, cc, 44, cv::Scalar(255, 255, 255), 2);
+        std::string label = cr.state;
+        if (cr.state == "ters/eğik") label += " " + std::to_string(cr.angle) + "d";
+        cv::putText(img, label, cc + cv::Point(-40, 58), cv::FONT_HERSHEY_SIMPLEX, 0.38,
+                    stateColor(cr.state), 1, cv::LINE_AA);
+    }
+    cv::imwrite(outPath, img);
+}
+
+int main(int argc, char** argv) {
+    try {
+        const std::string dir = dataDir(argc, argv);
+        fs::create_directories("out");
+
+        const cv::Mat tpl = loadGray(dir + "/sablon_parca.png");
+        const double tplHole = holeContrast(tpl, cv::Point(tpl.cols / 2, tpl.rows / 2));
+        std::cout << "Şablon delik kontrastı: " << tplHole << "\n";
+
+        for (const std::string name : {"fikstur_A", "fikstur_B"}) {
+            const cv::Mat gray = loadGray(dir + "/" + name + ".png");
+            const cv::Mat color = cv::imread(dir + "/" + name + ".png", cv::IMREAD_COLOR);
+            const json key = loadJson(dir + "/" + name + "_dogru_cevap.json");
+
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto cands = gatherCandidates(gray, tpl, 0.6f);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::cout << "\n=== " << name << " (aday sayısı " << cands.size() << ", " << sec << " sn) ===\n";
+
+            for (const float thr : {0.6f, 0.8f}) {
+                const auto dets = filterAndNms(cands, thr);
+                const auto cells = classifyCells(gray, dets, tplHole);
+                const int ok = compareWithKey(key, cells, false);
+                std::cout << "Eşik " << thr << ": NMS sonrası tespit = " << dets.size()
+                          << ", cep doğruluğu = " << ok << "/24\n";
+                compareWithKey(key, cells, true);
+
+                if (thr == 0.6f) {
+                    drawResult(color, key, cells, "out/" + name + "_sonuc.png");
+                    json j;
+                    j["goruntu"] = name + ".png";
+                    j["esik"] = thr;
+                    j["dogruluk"] = ok;
+                    for (const auto& cr : cells) {
+                        j["cepler"].push_back({{"satir", cr.row}, {"sutun", cr.col},
+                                               {"durum", cr.state}, {"aci_derece", cr.angle},
+                                               {"skor", cr.score}, {"delik_orani", cr.holeRatio},
+                                               {"anahtar", keyState(key, cr.row, cr.col)}});
+                    }
+                    std::ofstream("out/" + name + "_sonuc.json") << j.dump(2);
+                }
+            }
+        }
+        std::cout << "\nKaydedildi: out/fikstur_A_sonuc.png, out/fikstur_B_sonuc.png (+ .json)\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Hata: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
