@@ -1,0 +1,185 @@
+#pragma once
+#include "common.hpp"
+
+struct Crossing {
+    int frame;
+    cv::Point2f pos;
+};
+
+struct CountResult {
+    int count = 0;
+    std::vector<Crossing> crossings;
+};
+inline std::vector<std::vector<Detection>> detectAllFrames(const std::string& videoPath,
+                                                           const cv::Mat& tplGray, float minThr) {
+    cv::VideoCapture cap(videoPath);
+    if (!cap.isOpened()) throw std::runtime_error("Video açılamadı: " + videoPath);
+    std::vector<std::vector<Detection>> all;
+    cv::Mat frame, gray, res;
+    while (cap.read(frame)) {
+        cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+        cv::matchTemplate(gray, tplGray, res, cv::TM_CCOEFF_NORMED);
+        std::vector<Detection> cands;
+        collectPeaks(res, tplGray.size(), minThr, 0, cands);
+        all.push_back(nms(cands, minThr, 0.3f));
+    }
+    return all;
+}
+
+inline CountResult countCrossings(const std::vector<std::vector<Detection>>& dets, float thr,
+                                  float vx, float lineX = 480.f, float maxDist = 15.f,
+                                  int maxGap = 8) {
+    struct Track {
+        cv::Point2f last;
+        int lastFrame;
+    };
+    std::vector<Track> tracks;
+    CountResult R;
+    for (int f = 0; f < (int)dets.size(); ++f) {
+        std::vector<bool> used(tracks.size(), false);
+        for (const auto& d : dets[f]) {
+            if (d.score < thr) continue;
+            const cv::Point2f c = d.center();
+            int best = -1;
+            float bestDist = maxDist;
+            for (size_t t = 0; t < tracks.size(); ++t) {
+                if (used[t] || f - tracks[t].lastFrame > maxGap) continue;
+                const float px = tracks[t].last.x + vx * (f - tracks[t].lastFrame);
+                const float dist = std::hypot(px - c.x, tracks[t].last.y - c.y);
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    best = (int)t;
+                }
+            }
+            if (best < 0) {
+                tracks.push_back({c, f});
+                used.push_back(true);
+                continue;
+            }
+            Track& tr = tracks[best];
+            if (tr.last.x < lineX && c.x >= lineX) R.crossings.push_back({f, c});
+            tr.last = c;
+            tr.lastFrame = f;
+            used[best] = true;
+        }
+    }
+    R.count = (int)R.crossings.size();
+    return R;
+}
+
+struct Eval {
+    int tp = 0, fn = 0, fpSquare = 0, fpHex = 0, fpUnknown = 0, fpDuplicate = 0;
+};
+
+inline Eval evaluate(const std::vector<Crossing>& cr, const json& gt, int tol = 3) {
+    Eval e;
+    const auto& gec = gt["gecisler"];
+    std::vector<bool> matched(gec.size(), false);
+    for (const auto& c : cr) {
+        int bestJ = -1, bestDiff = tol + 1;
+        for (size_t j = 0; j < gec.size(); ++j) {
+            const int diff = std::abs(gec[j]["kare"].get<int>() - c.frame);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                bestJ = (int)j;
+            }
+        }
+        if (bestJ < 0) {
+            e.fpUnknown++;
+            continue;
+        }
+        if (matched[bestJ]) {
+            e.fpDuplicate++;
+            continue;
+        }
+        matched[bestJ] = true;
+        const std::string tur = gec[bestJ]["tur"].get<std::string>();
+        if (tur == "hedef") e.tp++;
+        else if (tur == "square") e.fpSquare++;
+        else if (tur == "hex") e.fpHex++;
+        else e.fpUnknown++;
+    }
+    for (size_t j = 0; j < gec.size(); ++j)
+        if (!matched[j] && gec[j]["tur"].get<std::string>() == "hedef") e.fn++;
+    return e;
+}
+
+inline void writeOverlay(const std::string& videoPath,
+                         const std::vector<std::vector<Detection>>& dets,
+                         const std::vector<Crossing>& cr, float thr, const std::string& outPath) {
+    cv::VideoCapture cap(videoPath);
+    cv::VideoWriter vw(outPath, cv::VideoWriter::fourcc('m', 'p', '4', 'v'), 30.0, cv::Size(960, 540));
+    if (!vw.isOpened()) throw std::runtime_error("Çıktı videosu açılamadı: " + outPath);
+    cv::Mat frame;
+    int f = 0, count = 0;
+    size_t k = 0;
+    while (cap.read(frame) && f < (int)dets.size()) {
+        while (k < cr.size() && cr[k].frame <= f) {
+            ++count;
+            ++k;
+        }
+        for (const auto& d : dets[f]) {
+            if (d.score < thr) continue;
+            cv::rectangle(frame, d.box, cv::Scalar(0, 255, 0), 2);
+        }
+        cv::line(frame, cv::Point(480, 0), cv::Point(480, 539), cv::Scalar(255, 255, 0), 2);
+        cv::putText(frame, "Sayac: " + std::to_string(count), cv::Point(20, 50),
+                    cv::FONT_HERSHEY_SIMPLEX, 1.4, cv::Scalar(0, 255, 255), 3, cv::LINE_AA);
+        vw.write(frame);
+        ++f;
+    }
+}
+
+
+int main(int argc, char** argv) {
+    try {
+        const std::string dir = dataDir(argc, argv);
+        const float thr = argc > 2 ? std::stof(argv[2]) : 0.7f;
+        fs::create_directories("out");
+
+        const cv::Mat tpl = loadGray(dir + "/sablon_konveyor.png");
+        std::cout << "Şablon: " << tpl.cols << "x" << tpl.rows << ", eşik = " << thr << "\n";
+
+        for (const std::string name : {"konveyor_kolay", "konveyor_zor"}) {
+            const std::string video = dir + "/" + name + ".mp4";
+            const json gt = loadJson(dir + "/" + name + "_dogru_cevap.json");
+
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto dets = detectAllFrames(video, tpl, 0.5f);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+
+            const CountResult cr = countCrossings(dets, thr, 6.f);
+            const Eval e = evaluate(cr.crossings, gt);
+
+            std::cout << "\n=== " << name << " (" << dets.size() << " kare, " << sec << " sn) ===\n";
+            std::cout << "Sayılan geçiş          : " << cr.count << "\n";
+            std::cout << "Cevap anahtarı hedef   : " << gt["cizgiyi_gecen_hedef_parca"] << "\n";
+            std::cout << "Doğru (TP)             : " << e.tp << "\n";
+            std::cout << "Kaçan hedef (FN)       : " << e.fn << "\n";
+            std::cout << "Yanlış: kare pul      : " << e.fpSquare << ", somun: " << e.fpHex
+                      << ", bilinmeyen: " << e.fpUnknown << ", tekrar: " << e.fpDuplicate << "\n";
+            std::cout << "Sayılan kareler        :";
+            for (const auto& c : cr.crossings) std::cout << " " << c.frame;
+            std::cout << "\n";
+
+            writeOverlay(video, dets, cr.crossings, thr, "out/" + name + "_sayim.mp4");
+
+            json j;
+            j["video"] = name + ".mp4";
+            j["esik"] = thr;
+            j["sayilan"] = cr.count;
+            j["tp"] = e.tp;
+            j["fn"] = e.fn;
+            j["fp_kare_pul"] = e.fpSquare;
+            j["fp_somun"] = e.fpHex;
+            for (const auto& c : cr.crossings)
+                j["gecisler"].push_back({{"kare", c.frame}, {"x", c.pos.x}, {"y", c.pos.y}});
+            std::ofstream("out/" + name + "_sonuc.json") << j.dump(2);
+        }
+        std::cout << "\nKaydedildi: out/konveyor_kolay_sayim.mp4, out/konveyor_zor_sayim.mp4\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Hata: " << e.what() << "\n";
+        return 1;
+    }
+    return 0;
+}
