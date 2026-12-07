@@ -1,131 +1,214 @@
-%%writefile 02_tek_parca.cpp
-#include <opencv2/opencv.hpp>
+%%writefile main.cpp
 
+#pragma once
+#include <opencv2/opencv.hpp>
+#include <opencv2/dnn.hpp>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
-#include <regex>
-#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace fs = std::filesystem;
+using json = nlohmann::json;
 
+inline std::string dataDir(int argc, char** argv) {
+    return argc > 1 ? argv[1] : "data";
+}
 
-struct Cevap {
-    int x = 0;
-    int y = 0;
-    std::string durum;
+inline cv::Mat loadGray(const std::string& path) {
+    cv::Mat img = cv::imread(path, cv::IMREAD_GRAYSCALE);
+    if (img.empty()) throw std::runtime_error("Görüntü okunamadı: " + path);
+    return img;
+}
+
+inline json loadJson(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("JSON açılamadı: " + path);
+    json j;
+    f >> j;
+    return j;
+}
+
+struct Detection {
+    cv::Rect box;
+    float score = 0.f;
+    int angle = 0;
+    cv::Point2f center() const {
+        return {box.x + box.width / 2.f, box.y + box.height / 2.f};
+    }
 };
 
+inline void collectPeaks(const cv::Mat& res, cv::Size tplSize, float thr, int angle,
+                         std::vector<Detection>& out) {
+    static const cv::Mat kernel = cv::Mat::ones(15, 15, CV_8U);
+    cv::Mat dil;
+    cv::dilate(res, dil, kernel);
+    cv::Mat peaks = (res == dil) & (res >= thr);
+    std::vector<cv::Point> pts;
+    cv::findNonZero(peaks, pts);
+    for (const auto& p : pts)
+        out.push_back({cv::Rect(p.x, p.y, tplSize.width, tplSize.height), res.at<float>(p), angle});
+}
 
-static std::vector<Cevap> load_fixture_gt(const std::string& yol) {
-    std::vector<Cevap> sonuc;
-    std::ifstream in(yol);
-    if (!in) return sonuc;
-    std::stringstream ss;
-    ss << in.rdbuf();
-    const std::string icerik = ss.str();
-
-    static const std::regex nesne(R"(\{[^{}]*\})");
-    static const std::regex xRe(R"("x"\s*:\s*(-?\d+))");
-    static const std::regex yRe(R"("y"\s*:\s*(-?\d+))");
-    static const std::regex durumRe(R"re("durum"\s*:\s*"([^"]*)")re");
-
-    for (auto it = std::sregex_iterator(icerik.begin(), icerik.end(), nesne);
-         it != std::sregex_iterator(); ++it) {
-        const std::string obj = it->str();
-        std::smatch mx, my, md;
-        if (std::regex_search(obj, mx, xRe) && std::regex_search(obj, my, yRe) &&
-            std::regex_search(obj, md, durumRe)) {
-            sonuc.push_back({std::stoi(mx[1]), std::stoi(my[1]), md[1]});
-        }
+inline std::vector<Detection> nms(const std::vector<Detection>& cands, float scoreThr,
+                                  float nmsThr = 0.3f) {
+    std::vector<cv::Rect> boxes;
+    std::vector<float> scores;
+    boxes.reserve(cands.size());
+    scores.reserve(cands.size());
+    for (const auto& d : cands) {
+        boxes.push_back(d.box);
+        scores.push_back(d.score);
     }
-    return sonuc;
+    std::vector<int> keep;
+    if (!boxes.empty()) cv::dnn::NMSBoxes(boxes, scores, scoreThr, nmsThr, keep);
+    std::vector<Detection> out;
+    out.reserve(keep.size());
+    for (int i : keep) out.push_back(cands[i]);
+    return out;
 }
 
-static cv::Mat grid3x2(const std::vector<cv::Mat>& t) {
-    cv::Mat r1, r2, g;
-    cv::hconcat(std::vector<cv::Mat>{t[0], t[1], t[2]}, r1);
-    cv::hconcat(std::vector<cv::Mat>{t[3], t[4], t[5]}, r2);
-    cv::vconcat(r1, r2, g);
-    return g;
+inline cv::Point cellCenter(int row, int col) {
+    return {100 + 110 * col, 100 + 110 * row};
 }
+
+inline const json* findCell(const json& key, int row, int col) {
+    for (const auto& cell : key["cepler"])
+        if (cell["satir"] == row && cell["sutun"] == col) return &cell;
+    return nullptr;
+}
+
+inline int normAngle(int a) {
+    a = ((a % 360) + 360) % 360;
+    if (a > 180) a -= 360;
+    return a;
+}
+
+inline cv::Mat rotateTemplate(const cv::Mat& tpl, double angle) {
+    const cv::Point2f c(tpl.cols / 2.f, tpl.rows / 2.f);
+    cv::Mat M = cv::getRotationMatrix2D(c, angle, 1.0);
+    cv::Mat out;
+    cv::warpAffine(tpl, out, M, tpl.size(), cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+    return out;
+}
+inline double holeContrast(const cv::Mat& gray, cv::Point c) {
+    cv::Mat hole = cv::Mat::zeros(gray.size(), CV_8U);
+    cv::Mat ring = cv::Mat::zeros(gray.size(), CV_8U);
+    cv::circle(hole, c, 4, cv::Scalar(255), -1);
+    cv::circle(ring, c, 14, cv::Scalar(255), -1);
+    cv::circle(ring, c, 10, cv::Scalar(0), -1);
+    const double h = cv::mean(gray, hole)[0];
+    const double r = cv::mean(gray, ring)[0];
+    return (r - h) / (r + 1e-6);
+}
+
+struct Method {
+    int code;
+    const char* name;
+    bool minIsBest; 
+    cv::Scalar color; 
+};
 
 int main(int argc, char** argv) {
-    const std::string ad = argc > 1 ? argv[1] : "fikstur_A";
-    fs::create_directories("sonuclar");
+    try {
+        const std::string dir = dataDir(argc, argv);
+        fs::create_directories("out");
 
-    const cv::Mat img = cv::imread("veri/" + ad + ".png", cv::IMREAD_GRAYSCALE);
-    const cv::Mat tpl = cv::imread("veri/sablon_parca.png", cv::IMREAD_GRAYSCALE);
-    if (img.empty() || tpl.empty()) {
-        std::cerr << "veri/fikstur_A.png ve veri/sablon_parca.png bulunamadi.\n";
+        const cv::Mat fixture = loadGray(dir + "/fikstur_A.png");
+        const cv::Mat tpl = loadGray(dir + "/sablon_parca.png");
+        cv::Mat marked = cv::imread(dir + "/fikstur_A.png", cv::IMREAD_COLOR);
+        const json key = loadJson(dir + "/fikstur_A_dogru_cevap.json");
+        const int half = tpl.cols / 2;
+
+        const std::vector<Method> methods = {
+            {cv::TM_SQDIFF, "TM_SQDIFF", true, cv::Scalar(0, 0, 255)},
+            {cv::TM_SQDIFF_NORMED, "TM_SQDIFF_NORMED", true, cv::Scalar(0, 128, 255)},
+            {cv::TM_CCORR, "TM_CCORR", false, cv::Scalar(0, 255, 255)},
+            {cv::TM_CCORR_NORMED, "TM_CCORR_NORMED", false, cv::Scalar(0, 255, 0)},
+            {cv::TM_CCOEFF, "TM_CCOEFF", false, cv::Scalar(255, 255, 0)},
+            {cv::TM_CCOEFF_NORMED, "TM_CCOEFF_NORMED", false, cv::Scalar(255, 0, 255)},
+        };
+
+        const int tileW = 340, tileH = 230, labelH = 30;
+        cv::Mat mapsCanvas(2 * (tileH + labelH), 3 * tileW, CV_8UC3, cv::Scalar(30, 30, 30));
+
+        std::cout << "Yöntem                 | en iyi merkez | cep (satir,sutun) | sonuç"
+                     "                              | süre(ms)\n";
+        std::cout << std::string(110, '-') << "\n";
+
+        for (size_t i = 0; i < methods.size(); ++i) {
+            const Method& m = methods[i];
+
+            const auto t0 = std::chrono::steady_clock::now();
+            cv::Mat res;
+            cv::matchTemplate(fixture, tpl, res, m.code);
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0).count();
+
+            double mn, mx;
+            cv::Point pmn, pmx;
+            cv::minMaxLoc(res, &mn, &mx, &pmn, &pmx);
+            const cv::Point best = m.minIsBest ? pmn : pmx;
+            const cv::Point center(best.x + half, best.y + half);
+
+            const int col = std::clamp((int)std::lround((center.x - 100) / 110.0), 0, 5);
+            const int row = std::clamp((int)std::lround((center.y - 100) / 110.0), 0, 3);
+            const cv::Point cc = cellCenter(row, col);
+            std::string verdict;
+            std::string cellText = "-";
+            if (std::hypot(center.x - cc.x, center.y - cc.y) > 20) {
+                verdict = "YANLIŞ (cep dışı)";
+            } else {
+                const json* cell = findCell(key, row, col);
+                const std::string durum = (*cell)["durum"].get<std::string>();
+                cellText = "(" + std::to_string(row) + "," + std::to_string(col) + ") " + durum;
+                if (durum == "dolu" && !cell->contains("aci_derece"))
+                    verdict = "DOĞRU";
+                else if (durum == "dolu")
+                    verdict = "YANLIŞ (ters/eğik parça)";
+                else
+                    verdict = "YANLIŞ (" + durum + " cep)";
+            }
+            std::printf("%-22s | (%3d,%3d)    | %-17s | %-33s | %.2f\n", m.name, center.x,
+                        center.y, cellText.c_str(), verdict.c_str(), ms);
+
+            cv::Mat norm, color;
+            cv::normalize(res, norm, 0, 255, cv::NORM_MINMAX, CV_8U);
+            if (m.minIsBest) norm = 255 - norm;
+            cv::applyColorMap(norm, color, cv::COLORMAP_JET);
+            cv::resize(color, color, cv::Size(tileW, tileH));
+            cv::Mat tile(tileH + labelH, tileW, CV_8UC3, cv::Scalar(30, 30, 30));
+            color.copyTo(tile(cv::Rect(0, labelH, tileW, tileH)));
+            cv::putText(tile, std::string(m.name) + " - " + verdict, cv::Point(6, 21),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+            tile.copyTo(mapsCanvas(cv::Rect((int)(i % 3) * tileW, (int)(i / 3) * (tileH + labelH),
+                                            tileW, tileH + labelH)));
+
+            cv::rectangle(marked, cv::Rect(best.x, best.y, tpl.cols, tpl.rows), m.color, 2);
+        }
+
+        cv::Mat big;
+        cv::copyMakeBorder(marked, big, 0, 170, 0, 0, cv::BORDER_CONSTANT, cv::Scalar(30, 30, 30));
+        for (size_t i = 0; i < methods.size(); ++i) {
+            cv::putText(big, methods[i].name, cv::Point(20, 560 + 25 * (int)i),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.6, methods[i].color, 2, cv::LINE_AA);
+        }
+
+        cv::imwrite("out/task1_skor_haritalari.png", mapsCanvas);
+        cv::imwrite("out/task1_en_iyi_eslesmeler.png", big);
+        std::cout << "\nKaydedildi: out/task1_skor_haritalari.png, out/task1_en_iyi_eslesmeler.png\n";
+    } catch (const std::exception& e) {
+        std::cerr << "Hata: " << e.what() << "\n";
         return 1;
     }
-    const auto gt = load_fixture_gt("veri/" + ad + "_dogru_cevap.json");
-    if (gt.empty()) std::cerr << "Uyari: dogru cevap dosyasi bos veya yok.\n";
-    std::printf("Goruntu: %s\n", ad.c_str());
-
-    struct Yontem {
-        const char* ad;
-        int kod;
-    };
-    const Yontem yontemler[] = {
-        {"TM_SQDIFF", cv::TM_SQDIFF},         {"TM_SQDIFF_NORMED", cv::TM_SQDIFF_NORMED},
-        {"TM_CCORR", cv::TM_CCORR},           {"TM_CCORR_NORMED", cv::TM_CCORR_NORMED},
-        {"TM_CCOEFF", cv::TM_CCOEFF},         {"TM_CCOEFF_NORMED", cv::TM_CCOEFF_NORMED}};
-
-    cv::Mat fixtureColor;
-    cv::cvtColor(img, fixtureColor, cv::COLOR_GRAY2BGR);
-
-    std::vector<cv::Mat> isiTile, konumTile;
-    std::printf("%-18s %-14s %-12s %s\n", "Yontem", "En iyi konum", "Skor", "Sonuc");
-
-    for (const auto& y : yontemler) {
-        cv::Mat res;
-        cv::matchTemplate(img, tpl, res, y.kod);
-
-        double mn, mx;
-        cv::Point pmn, pmx;
-        cv::minMaxLoc(res, &mn, &mx, &pmn, &pmx);
-
-        
-        const bool dusukIyi = (y.kod == cv::TM_SQDIFF || y.kod == cv::TM_SQDIFF_NORMED);
-        const cv::Point best = dusukIyi ? pmn : pmx;
-        const double skor = dusukIyi ? mn : mx;
-        const cv::Point merkez = best + cv::Point(tpl.cols / 2, tpl.rows / 2);
-
-        bool dogru = false;
-        for (const auto& c : gt)
-            if (c.durum == "dogru" && std::hypot(merkez.x - c.x, merkez.y - c.y) < 20) dogru = true;
-
-        std::printf("%-18s (%3d,%3d)    %-12.4f %s\n", y.ad, best.x, best.y, skor,
-                    dogru ? "DOGRU" : "YANLIS");
-
-        cv::Mat h = dusukIyi ? cv::Mat(-res) : res.clone();
-        cv::normalize(h, h, 0, 255, cv::NORM_MINMAX);
-        h.convertTo(h, CV_8U);
-
-        cv::Mat isi;
-        cv::applyColorMap(h, isi, cv::COLORMAP_JET);
-        cv::circle(isi, best, 12, cv::Scalar(255, 255, 255), 2);
-        cv::putText(isi, y.ad, cv::Point(8, 24), cv::FONT_HERSHEY_SIMPLEX, 0.6,
-                    cv::Scalar(255, 255, 255), 2);
-        cv::resize(isi, isi, cv::Size(480, 360));
-        isiTile.push_back(isi);
-
-        cv::Mat k = fixtureColor.clone();
-        cv::rectangle(k, cv::Rect(best, tpl.size()),
-                      dogru ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 0, 255), 3);
-        cv::putText(k, std::string(y.ad) + (dogru ? " OK" : " YANLIS"), cv::Point(10, 30),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.9, cv::Scalar(0, 255, 255), 2);
-        cv::resize(k, k, cv::Size(480, 360));
-        konumTile.push_back(k);
-    }
-
-    cv::imwrite("sonuclar/" + ad + "_tek_parca_skor_haritalari.png", grid3x2(isiTile));
-    cv::imwrite("sonuclar/" + ad + "_tek_parca_konumlar.png", grid3x2(konumTile));
-    std::cout << "\nKaydedildi: sonuclar/" << ad << "_tek_parca_*.png\n";
     return 0;
 }
+
