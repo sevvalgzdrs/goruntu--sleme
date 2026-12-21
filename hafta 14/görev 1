@@ -1,0 +1,92 @@
+ static std::vector<fs::path> jpgListele(const fs::path& klasor) {
+    std::vector<fs::path> v;
+    for (const auto& e : fs::directory_iterator(klasor)) {
+        std::string uz = e.path().extension().string();
+        std::transform(uz.begin(), uz.end(), uz.begin(), ::tolower);
+        if (e.is_regular_file() && (uz == ".jpg" || uz == ".jpeg")) v.push_back(e.path());
+    }
+    std::sort(v.begin(), v.end());  
+    return v;
+}
+
+
+static std::string notYoluBul(const fs::path& notKok, const std::string& sinif, const fs::path& resim) {
+    if (notKok.empty()) return "";
+    std::string kok = resim.stem().string();
+    if (kok.rfind("image_", 0) == 0) kok = "annotation_" + kok.substr(6);
+    fs::path p = notKok / notKlasoru(sinif) / (kok + ".mat");
+    return fs::exists(p) ? p.string() : "";
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2 || std::string(argv[1]).rfind("--", 0) == 0) {
+        std::cerr << "Kullanım: " << argv[0] << " <caltech101_klasoru> [--cikti cikti] [--tohum 42]\n";
+        return 1;
+    }
+    const fs::path kok = argv[1];
+    const std::string cikti = argDeger(argc, argv, "--cikti", "cikti");
+    const unsigned tohum = static_cast<unsigned>(std::stoul(argDeger(argc, argv, "--tohum", std::to_string(VARSAYILAN_TOHUM))));
+
+    fs::path resimKok = fs::exists(kok / "101_ObjectCategories") ? kok / "101_ObjectCategories" : kok;
+    fs::path notKok;
+    for (const fs::path& aday : {kok / "Annotations", resimKok.parent_path() / "Annotations"})
+        if (fs::exists(aday)) { notKok = aday; break; }
+
+    rapor::bolumBasligi("GÖREV 1 — Veri seçimi ve %70/%30 katmanlı bölme");
+    std::cout << "Resim klasörü : " << resimKok.string() << '\n'
+              << "Annotation    : " << (notKok.empty() ? std::string("(yok — tüm resim kullanılacak)") : notKok.string()) << '\n'
+              << "Tohum (seed)  : " << tohum << "\n";
+
+    std::mt19937 rng(tohum);  
+    std::vector<Ornek> ornekler;
+    rapor::Tablo tablo;
+    int toplamE = 0, toplamT = 0;
+
+    for (int etiket = 0; etiket < sinifSayisi(); ++etiket) {
+        const std::string& sinif = sinifAdlari()[etiket];
+        fs::path klasor = resimKok / sinif;
+        if (!fs::exists(klasor)) {
+            std::cerr << "HATA: sınıf klasörü bulunamadı: " << klasor << '\n';
+            return 2;
+        }
+        auto resimler = jpgListele(klasor);
+        const int mevcut = static_cast<int>(resimler.size());
+        karistir(resimler, rng);
+        const int alinan = std::min(MAKS_RESIM, mevcut);
+        const int egitimSay = static_cast<int>(std::lround(alinan * EGITIM_ORANI));
+
+        int notlu = 0;
+        for (int j = 0; j < alinan; ++j) {
+            Ornek o;
+            o.kume = j < egitimSay ? "egitim" : "test";
+            o.etiket = etiket;
+            o.resimYolu = resimler[j].string();
+            o.notYolu = notYoluBul(notKok, sinif, resimler[j]);
+            notlu += !o.notYolu.empty();
+            ornekler.push_back(o);
+        }
+        toplamE += egitimSay;
+        toplamT += alinan - egitimSay;
+        tablo.push_back({sinif, std::to_string(etiket), std::to_string(mevcut), std::to_string(alinan),
+                         std::to_string(egitimSay), std::to_string(alinan - egitimSay),
+                         std::to_string(notlu) + "/" + std::to_string(alinan)});
+    }
+    tablo.push_back({"TOPLAM", "", "", std::to_string(toplamE + toplamT), std::to_string(toplamE),
+                     std::to_string(toplamT), ""});
+    rapor::tabloYazdir({"Sınıf", "Etiket", "Mevcut", "Alınan", "Eğitim", "Test", "ROI notu"}, tablo);
+
+    
+    std::set<std::string> egitimSet;
+    for (const auto& o : ornekler)
+        if (o.kume == "egitim") egitimSet.insert(o.resimYolu);
+    int kesisim = 0;
+    for (const auto& o : ornekler)
+        if (o.kume == "test" && egitimSet.count(o.resimYolu)) ++kesisim;
+    std::cout << "Eğitim ∩ Test = " << kesisim << " resim " << (kesisim == 0 ? "(kümeler ayrık ✓)" : "(HATA!)") << '\n';
+
+    klasorOlustur(cikti);
+    const std::string yol = (fs::path(cikti) / "bolme.csv").string();
+    bolmeYaz(yol, ornekler);
+    std::cout << "Bölme dosyası yazıldı: " << yol << '\n';
+    return kesisim == 0 ? 0 : 3;
+}
