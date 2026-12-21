@@ -1,0 +1,114 @@
+static bool oyEsitligiVar(const model::KendiKNN& knn, const float* ornek, int k) {
+    const cv::Mat& X = knn.X();
+    std::vector<std::pair<double, int>> uz(X.rows);
+    for (int i = 0; i < X.rows; ++i) uz[i] = {oz::uzaklik(ornek, X.ptr<float>(i), X.cols, oz::Olcut::L2), i};
+    std::partial_sort(uz.begin(), uz.begin() + k, uz.end());
+    std::map<int, int> oy;
+    for (int j = 0; j < k; ++j) oy[knn.y().at<int>(uz[j].second)]++;
+    int enCok = 0, kacSinif = 0;
+    for (auto& [e, s] : oy) enCok = std::max(enCok, s);
+    for (auto& [e, s] : oy) kacSinif += s == enCok;
+    return kacSinif > 1;
+}
+
+int main(int argc, char** argv) {
+    const std::string cikti = argDeger(argc, argv, "--cikti", "cikti");
+    const std::string modelKlasoru = (fs::path(cikti) / "modeller").string();
+    rapor::bolumBasligi("GÖREV 3 — Kendi kNN ve cv::ml::KNearest karşılaştırması");
+
+    VeriKumesi v;
+    try {
+        v = veriKumesiOku((fs::path(cikti) / "oznitelikler.yml.gz").string(), true);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+    std::cout << "Eğitim: " << v.Xegitim.rows << " örnek, Test: " << v.Xtest.rows << " örnek, boyut: " << v.Xegitim.cols
+              << "\n";
+
+   
+    model::KendiKNN kendi;
+    kendi.egit(v.Xegitim, v.yEgitim);
+
+   
+    auto knn = cv::ml::KNearest::create();
+    knn->setIsClassifier(true);
+    knn->setAlgorithmType(cv::ml::KNearest::BRUTE_FORCE);
+    knn->train(cv::ml::TrainData::create(v.Xegitim, cv::ml::ROW_SAMPLE, v.yEgitim));
+
+    std::vector<std::string> basliklar = {"k"};
+    for (oz::Olcut o : oz::tumOlcutler()) basliklar.push_back("Kendi " + oz::olcutAdi(o));
+    basliklar.insert(basliklar.end(), {"KNearest (L2)", "Kendi-L2 ↔ KNearest uyumu", "Farklı tahmin"});
+
+    rapor::Tablo tablo;
+    std::ostringstream farkNotu;
+    for (int k : model::kAdaylari()) {
+        std::vector<std::string> satir = {std::to_string(k)};
+        cv::Mat kendiL2;
+        for (oz::Olcut o : oz::tumOlcutler()) {
+            cv::Mat p = kendi.tahmin(v.Xtest, k, o);
+            satir.push_back(rapor::yuzde(rapor::dogruluk(v.yTest, p)));
+            if (o == oz::Olcut::L2) kendiL2 = p;
+        }
+        cv::Mat sonuc, pKnn;
+        knn->findNearest(v.Xtest, k, sonuc);
+        sonuc.convertTo(pKnn, CV_32S);
+        satir.push_back(rapor::yuzde(rapor::dogruluk(v.yTest, pKnn)));
+
+        int farkli = 0, esitlikten = 0;
+        for (int i = 0; i < v.Xtest.rows; ++i)
+            if (kendiL2.at<int>(i) != pKnn.at<int>(i)) {
+                ++farkli;
+                esitlikten += oyEsitligiVar(kendi, v.Xtest.ptr<float>(i), k);
+            }
+        satir.push_back(rapor::yuzde(1.0 - double(farkli) / v.Xtest.rows, 1));
+        satir.push_back(std::to_string(farkli));
+        tablo.push_back(satir);
+        if (farkli)
+            farkNotu << "  k=" << k << ": " << farkli << " farklı tahminin " << esitlikten << " tanesi oy eşitliği durumunda.\n";
+    }
+    std::cout << "\nTest kümesi doğrulukları (aynı öznitelikler, aynı eğitim/test bölmesi):\n";
+    rapor::tabloYazdir(basliklar, tablo);
+    std::cout << "Not: Kendi kNN'nin L2 sütunu ile KNearest aynı yöntemdir. KNearest oy eşitliğinde\n"
+                 "     en küçük etiketi seçer; bizim gerçeklememiz en yakın komşusu daha yakın olan sınıfı seçer.\n"
+                 "     k=1'de eşitlik olmadığından iki gerçekleme birebir aynı sonucu vermelidir.\n";
+    if (!farkNotu.str().empty()) std::cout << farkNotu.str();
+
+    
+    rapor::bolumBasligi("Model seçimi — eğitim kümesinde birini-dışarıda-bırak (LOO)");
+    model::KendiKnnModel kendiModel;
+    kendiModel.egit(v.Xegitim, v.yEgitim);
+    std::vector<std::string> looBaslik = {"Ölçüt"};
+    for (int k : model::kAdaylari()) looBaslik.push_back("k=" + std::to_string(k));
+    rapor::Tablo looTablo;
+    for (size_t oi = 0; oi < oz::tumOlcutler().size(); ++oi) {
+        std::vector<std::string> s = {oz::olcutAdi(oz::tumOlcutler()[oi])};
+        for (double d : kendiModel.looTablosu[oi]) s.push_back(rapor::yuzde(d));
+        looTablo.push_back(s);
+    }
+    rapor::tabloYazdir(looBaslik, looTablo);
+
+    model::KNearestModel knnModel;
+    knnModel.egit(v.Xegitim, v.yEgitim);
+    kendiModel.kaydet(modelKlasoru);
+    knnModel.kaydet(modelKlasoru);
+    std::cout << "Seçilen kendi kNN      : " << kendiModel.parametreler() << "  (LOO " << rapor::yuzde(kendiModel.dogrulamaDogrulugu)
+              << ")  -> " << kendiModel.modelYolu(modelKlasoru) << '\n'
+              << "Seçilen KNearest       : " << knnModel.parametreler() << "  (LOO " << rapor::yuzde(knnModel.dogrulamaDogrulugu)
+              << ")  -> " << knnModel.modelYolu(modelKlasoru) << '\n';
+
+    
+    std::ostringstream md;
+    md << "# Görev 3 — Kendi kNN ve cv::ml::KNearest\n\n"
+       << "Eğitim: " << v.Xegitim.rows << " örnek, test: " << v.Xtest.rows << " örnek, öznitelik boyutu: " << v.Xegitim.cols << ".\n\n"
+       << "## Test doğrulukları\n\n" << rapor::tabloMarkdown(basliklar, tablo) << '\n'
+       << "KNearest oy eşitliğinde en küçük etiketi, kendi gerçeklememiz en yakın komşusu daha yakın olan sınıfı seçer.\n"
+       << (farkNotu.str().empty() ? std::string() : "\n" + farkNotu.str()) << '\n'
+       << "## Eğitim kümesinde LOO doğrulukları (model seçimi)\n\n" << rapor::tabloMarkdown(looBaslik, looTablo) << '\n'
+       << "- Seçilen kendi kNN: " << kendiModel.parametreler() << '\n'
+       << "- Seçilen KNearest: " << knnModel.parametreler() << '\n';
+    const std::string mdYolu = (fs::path(cikti) / "gorev3_knn_sonuclari.md").string();
+    rapor::metinKaydet(mdYolu, md.str());
+    std::cout << "Rapor: " << mdYolu << '\n';
+    return 0;
+}
