@@ -1,0 +1,297 @@
+struct ModelSonucu {
+    std::string tur, ad, parametre, yontem;
+    double dogrulama = 0, test = 0;
+    cv::Mat tahmin, km;
+};
+
+struct Hata {
+    int i;  // test indeksi
+    int gercek, tahmin;
+    std::string model;
+    std::vector<std::string> nedenler;
+};
+
+
+static double enBoyOrani(const Ornek& o) {
+    cv::Rect r;
+    if (caltechKutuOku(o.notYolu, r)) return double(r.width) / std::max(1, r.height);
+    cv::Mat m = cv::imread(o.resimYolu, cv::IMREAD_REDUCED_GRAYSCALE_4);
+    return m.empty() ? 1.0 : double(m.cols) / std::max(1, m.rows);
+}
+
+static std::vector<std::string> nedenBul(const VeriKumesi& v, int i, int gercek, int tahmin, const cv::Mat& merkez,
+                                         const std::vector<double>& tipikEnBoy) {
+    const auto& adlar = sinifAdlari();
+    const std::string G = adlar[gercek], T = adlar[tahmin];
+    std::vector<std::string> n;
+    cv::Rect roi;
+    cv::Mat resim = roiYukle(v.testOrnekleri[i], &roi);
+    const cv::Mat x = v.Xtest.row(i);
+
+    std::vector<cv::Mat> k;
+    cv::split(resim, k);
+    cv::Mat d01, d12;
+    cv::absdiff(k[0], k[1], d01);
+    cv::absdiff(k[1], k[2], d12);
+    double kanalFarki = cv::mean(d01)[0] + cv::mean(d12)[0];
+    if (kanalFarki < 4)
+        n.push_back("Resim gri tonlamalı: renk histogramında yalnız parlaklık var, renk ipucu yok.");
+
+    int yaniltici = 0;
+    for (const auto& g : v.gruplar) {
+        double dG = cv::norm(x.colRange(g.bas, g.bit), merkez.row(gercek).colRange(g.bas, g.bit));
+        double dT = cv::norm(x.colRange(g.bas, g.bit), merkez.row(tahmin).colRange(g.bas, g.bit));
+        if (dT >= dG) continue;
+        ++yaniltici;
+        std::string oran = " (uzaklık " + rapor::sayi(dT, 4) + " < " + rapor::sayi(dG, 4) + ")";
+        if (g.ad == "renk")
+            n.push_back("Renk dağılımı '" + T + "' ortalamasına '" + G + "' ortalamasından daha yakın" + oran +
+                        ": benzer arka plan rengi/aydınlatma.");
+        else if (g.ad == "lbp")
+            n.push_back("Doku (LBP) '" + T + "' sınıfına daha yakın" + oran + ": yüzey veya arka plan dokusu benzer.");
+        else
+            n.push_back("Kenar/şekil yapısı (HoG) '" + T + "' sınıfına daha yakın" + oran +
+                        ": poz, bakış açısı ya da kırpma sınıfın tipik örneklerinden farklı.");
+    }
+    if (yaniltici == 0)
+        n.push_back("Hiçbir öznitelik grubu tek başına yanıltıcı değil; örnek iki sınıfın karar sınırına çok yakın.");
+
+    double eb = double(roi.width) / std::max(1, roi.height), t = tipikEnBoy[gercek];
+    if (std::max(eb / t, t / eb) > 1.6)
+        n.push_back("ROI en-boy oranı " + rapor::sayi(eb, 3) + ", '" + G + "' için tipik değer " + rapor::sayi(t, 3) +
+                    ": 128x128'e getirilince şekil alışılmadık biçimde bozuluyor.");
+
+    cv::Mat gri;
+    cv::cvtColor(resim, gri, cv::COLOR_BGR2GRAY);
+    cv::Scalar ort, sapma;
+    cv::meanStdDev(gri, ort, sapma);
+    if (sapma[0] < 30)
+        n.push_back("Düşük kontrast (std=" + rapor::sayi(sapma[0], 3) + "): kenar ve doku öznitelikleri zayıf.");
+
+    int enYakin = 0;
+    double dMin = 1e30;
+    for (int j = 0; j < v.Xegitim.rows; ++j) {
+        double d = cv::norm(x, v.Xegitim.row(j));
+        if (d < dMin) { dMin = d; enYakin = j; }
+    }
+    n.push_back("En yakın eğitim resmi: " + adlar[v.yEgitim.at<int>(enYakin)] + "/" +
+                fs::path(v.egitimOrnekleri[enYakin].resimYolu).filename().string());
+    return n;
+}
+
+static cv::Mat karoCiz(const Ornek& o, const Hata& h, int sira) {
+    const int W = 230, H = 170, ALT = 54;
+    cv::Mat karo(H + ALT, W, CV_8UC3, cv::Scalar::all(255));
+    cv::Mat resim = cv::imread(o.resimYolu, cv::IMREAD_COLOR);
+    if (!resim.empty()) {
+        cv::Rect roi;
+        roiYukle(o, &roi);
+        double s = std::min(double(W - 6) / resim.cols, double(H - 6) / resim.rows);
+        cv::Mat k;
+        cv::resize(resim, k, cv::Size(), s, s, cv::INTER_AREA);
+        cv::Rect r((W - k.cols) / 2, (H - k.rows) / 2, k.cols, k.rows);
+        k.copyTo(karo(r));
+        cv::Rect kutu(r.x + int(roi.x * s), r.y + int(roi.y * s), int(roi.width * s), int(roi.height * s));
+        cv::rectangle(karo, kutu & cv::Rect(0, 0, W, H), {0, 200, 0}, 2);  // ROI (yeşil)
+    }
+    const auto& adlar = sinifAdlari();
+    const int f = cv::FONT_HERSHEY_SIMPLEX;
+    cv::putText(karo, "#" + std::to_string(sira) + "  " + rapor::asciiYap(h.model), {5, H + 15}, f, 0.42, {80, 80, 80}, 1, cv::LINE_AA);
+    cv::putText(karo, "Gercek: " + adlar[h.gercek], {5, H + 32}, f, 0.45, {0, 120, 0}, 1, cv::LINE_AA);
+    cv::putText(karo, "Tahmin: " + adlar[h.tahmin], {5, H + 49}, f, 0.45, {0, 0, 200}, 1, cv::LINE_AA);
+    cv::rectangle(karo, {0, 0, W, H + ALT}, {180, 180, 180}, 1);
+    return karo;
+}
+
+int main(int argc, char** argv) {
+    const std::string cikti = argDeger(argc, argv, "--cikti", "cikti");
+    const std::string modelKlasoru = (fs::path(cikti) / "modeller").string();
+    const std::string kmKlasoru = (fs::path(cikti) / "karisiklik").string();
+    klasorOlustur(kmKlasoru);
+    const auto& adlar = sinifAdlari();
+    const int C = sinifSayisi();
+
+    VeriKumesi v;
+    try {
+        v = veriKumesiOku((fs::path(cikti) / "oznitelikler.yml.gz").string(), true);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+
+    rapor::bolumBasligi("GÖREV 5 — Modeller dosyadan yüklenip test ediliyor");
+    std::vector<ModelSonucu> sonuclar;
+    for (const auto& tur : model::tumModelTurleri()) {
+        auto m = model::olustur(tur);
+        try {
+            m->yukle(modelKlasoru);
+        } catch (const std::exception& e) {
+            std::cerr << "[uyarı] " << e.what() << " (Görev 3/4 çalıştırıldı mı?)\n";
+            continue;
+        }
+        ModelSonucu s;
+        s.tur = tur;
+        s.ad = m->gorunenAd();
+        s.parametre = m->parametreler();
+        s.dogrulama = m->dogrulamaDogrulugu;
+        s.yontem = m->dogrulamaYontemi;
+        s.tahmin = m->tahmin(v.Xtest);
+        s.km = rapor::karisiklikMatrisi(v.yTest, s.tahmin, C);
+        s.test = rapor::dogruluk(s.km);
+        std::cout << "\nYüklendi: " << m->modelYolu(modelKlasoru) << "  [" << s.parametre << "]";
+        rapor::karisiklikYazdir(s.km, adlar, s.ad + " — karışıklık matrisi");
+        rapor::karisiklikCsvKaydet(s.km, adlar, (fs::path(kmKlasoru) / (tur + ".csv")).string());
+        rapor::karisiklikResimKaydet(s.km, adlar, s.ad, (fs::path(kmKlasoru) / (tur + ".png")).string());
+        sonuclar.push_back(s);
+    }
+    if (sonuclar.empty()) {
+        std::cerr << "Hiç model yüklenemedi.\n";
+        return 2;
+    }
+
+    size_t enIyi = 0, testteEnIyi = 0;
+    for (size_t i = 1; i < sonuclar.size(); ++i) {
+        if (sonuclar[i].dogrulama > sonuclar[enIyi].dogrulama) enIyi = i;
+        if (sonuclar[i].test > sonuclar[testteEnIyi].test) testteEnIyi = i;
+    }
+
+    rapor::bolumBasligi("Özet — test doğrulukları");
+    std::vector<std::string> ozetBaslik = {"Model", "Parametreler", "Doğrulama (eğitim)", "Test doğruluğu"};
+    rapor::Tablo ozet;
+    for (size_t i = 0; i < sonuclar.size(); ++i) {
+        const auto& s = sonuclar[i];
+        ozet.push_back({s.ad + (i == enIyi ? " ★" : ""), s.parametre, rapor::yuzde(s.dogrulama) + " (" + s.yontem + ")",
+                        rapor::yuzde(s.test)});
+    }
+    rapor::tabloYazdir(ozetBaslik, ozet);
+    std::cout << "★ En iyi model (eğitim doğrulamasına göre): " << sonuclar[enIyi].ad << '\n';
+    if (testteEnIyi != enIyi)
+        std::cout << "  Not: test kümesinde en yüksek doğruluk " << sonuclar[testteEnIyi].ad << " modelinde ("
+                  << rapor::yuzde(sonuclar[testteEnIyi].test) << "). Seçim test verisine bakılmadan yapıldığı için "
+                  << sonuclar[enIyi].ad << " kullanıldı.\n";
+
+    rapor::bolumBasligi("En iyi model (" + sonuclar[enIyi].ad + ") — öznitelik grupları");
+    const std::vector<std::pair<std::string, std::vector<std::string>>> altKumeler = {
+        {"Yalnız renk", {"renk"}}, {"Yalnız LBP", {"lbp"}}, {"Yalnız HoG", {"hog"}}, {"Hepsi (renk+LBP+HoG)", {"renk", "lbp", "hog"}}};
+    std::vector<std::string> ablBaslik = {"Öznitelikler", "Boyut", "Seçilen parametreler", "Doğrulama (eğitim)", "Test doğruluğu"};
+    rapor::Tablo ablTablo;
+    std::ostringstream ablKm;
+    for (const auto& [ad, gruplar] : altKumeler) {
+        cv::Mat Xe = sutunSec(v.Xegitim, v.gruplar, gruplar);
+        cv::Mat Xt = sutunSec(v.Xtest, v.gruplar, gruplar);
+        auto m = model::olustur(sonuclar[enIyi].tur);
+        std::cout << "> " << ad << " (" << Xe.cols << " boyut) eğitiliyor..." << std::flush;
+        m->egit(Xe, v.yEgitim);  // hiperparametre seçimi dahil, yalnız eğitim verisiyle
+        const std::string klasor =
+            (fs::path(modelKlasoru) / "ablasyon" / (gruplar.size() == 3 ? std::string("hepsi") : gruplar[0])).string();
+        m->kaydet(klasor);
+        auto yuklenen = model::olustur(sonuclar[enIyi].tur);  // test için yine dosyadan yükle
+        yuklenen->yukle(klasor);
+        cv::Mat km = rapor::karisiklikMatrisi(v.yTest, yuklenen->tahmin(Xt), C);
+        std::cout << " test doğruluğu " << rapor::yuzde(rapor::dogruluk(km)) << '\n';
+        ablTablo.push_back({ad, std::to_string(Xe.cols), m->parametreler(), rapor::yuzde(m->dogrulamaDogrulugu),
+                            rapor::yuzde(rapor::dogruluk(km))});
+        ablKm << "### " << ad << "\n\n" << rapor::karisiklikMarkdown(km, adlar) << '\n';
+    }
+    rapor::tabloYazdir(ablBaslik, ablTablo);
+
+    rapor::bolumBasligi("Yanlış sınıflandırılan resimler");
+    cv::Mat merkez = cv::Mat::zeros(C, v.Xegitim.cols, CV_64F); 
+    std::vector<int> sayac(C, 0);
+    std::vector<std::vector<double>> enBoylar(C);
+    for (int j = 0; j < v.Xegitim.rows; ++j) {
+        int c = v.yEgitim.at<int>(j);
+        cv::Mat satir;
+        v.Xegitim.row(j).convertTo(satir, CV_64F);
+        merkez.row(c) += satir;
+        sayac[c]++;
+        enBoylar[c].push_back(enBoyOrani(v.egitimOrnekleri[j]));
+    }
+    std::vector<double> tipikEnBoy(C, 1.0);
+    for (int c = 0; c < C; ++c) {
+        merkez.row(c) /= std::max(1, sayac[c]);
+        if (!enBoylar[c].empty()) {
+            std::nth_element(enBoylar[c].begin(), enBoylar[c].begin() + enBoylar[c].size() / 2, enBoylar[c].end());
+            tipikEnBoy[c] = enBoylar[c][enBoylar[c].size() / 2]; 
+        }
+    }
+    merkez.convertTo(merkez, CV_32F);
+
+    std::vector<size_t> sira = {enIyi};
+    for (size_t i = 0; i < sonuclar.size(); ++i)
+        if (i != enIyi) sira.push_back(i);
+    std::stable_sort(sira.begin() + 1, sira.end(), [&](size_t a, size_t b) { return sonuclar[a].test > sonuclar[b].test; });
+    std::vector<Hata> hatalar;
+    std::set<int> eklenen;
+    const size_t MAKS_GOSTER = 15;
+    for (size_t si : sira) {
+        const auto& s = sonuclar[si];
+        for (int i = 0; i < v.Xtest.rows; ++i) {
+            if (s.tahmin.at<int>(i) == v.yTest.at<int>(i) || eklenen.count(i)) continue;
+            if (si != enIyi && hatalar.size() >= 5) break;
+            if (hatalar.size() >= MAKS_GOSTER) break;
+            hatalar.push_back({i, v.yTest.at<int>(i), s.tahmin.at<int>(i), s.ad, {}});
+            eklenen.insert(i);
+        }
+        if (hatalar.size() >= 5) break;
+    }
+    if (hatalar.size() < 5) std::cout << "Not: tüm modellerde toplam " << hatalar.size() << " farklı hatalı resim var.\n";
+
+    std::ostringstream analiz;
+    std::vector<cv::Mat> karolar;
+    for (size_t h = 0; h < hatalar.size(); ++h) {
+        auto& e = hatalar[h];
+        e.nedenler = nedenBul(v, e.i, e.gercek, e.tahmin, merkez, tipikEnBoy);
+        const auto& o = v.testOrnekleri[e.i];
+        analiz << "**#" << h + 1 << "** `" << adlar[e.gercek] << "/" << fs::path(o.resimYolu).filename().string()
+               << "` — gerçek: **" << adlar[e.gercek] << "**, tahmin: **" << adlar[e.tahmin] << "** (" << e.model << ")\n";
+        std::cout << "#" << h + 1 << "  " << o.resimYolu << "\n    gerçek: " << adlar[e.gercek] << "   tahmin: "
+                  << adlar[e.tahmin] << "   model: " << e.model << '\n';
+        for (const auto& n : e.nedenler) {
+            std::cout << "    - " << n << '\n';
+            analiz << "  - " << n << '\n';
+        }
+        analiz << '\n';
+        karolar.push_back(karoCiz(o, e, int(h + 1)));
+    }
+
+    std::string montajYolu;
+    if (!karolar.empty()) {
+        const int sutun = 5;
+        while (karolar.size() % sutun) karolar.push_back(cv::Mat(karolar[0].size(), CV_8UC3, cv::Scalar::all(255)));
+        std::vector<cv::Mat> satirlar;
+        for (size_t i = 0; i < karolar.size(); i += sutun) {
+            cv::Mat s;
+            cv::hconcat(std::vector<cv::Mat>(karolar.begin() + i, karolar.begin() + i + sutun), s);
+            satirlar.push_back(s);
+        }
+        cv::Mat montaj;
+        cv::vconcat(satirlar, montaj);
+        montajYolu = (fs::path(cikti) / "yanlis_siniflandirilanlar.jpg").string();
+        cv::imwrite(montajYolu, montaj);
+        std::cout << "\nYanlış sınıflandırılan resimler (yeşil kutu = ROI): " << montajYolu << '\n';
+        if (argVar(argc, argv, "--goster")) {
+            cv::imshow("Yanlis siniflandirilanlar (bir tusa basin)", montaj);
+            cv::waitKey(0);
+        }
+    }
+    std::ostringstream md;
+    md << "# Sonuçlar\n\n"
+       << "Eğitim: " << v.Xegitim.rows << " resim, test: " << v.Xtest.rows << " resim, öznitelik boyutu: " << v.Xegitim.cols
+       << ". Tüm modeller test öncesinde dosyadan yüklendi.\n\n"
+       << "## 1. Test doğrulukları\n\n" << rapor::tabloMarkdown(ozetBaslik, ozet) << '\n'
+       << "★ En iyi model, test kümesine bakılmadan eğitim kümesindeki doğrulama doğruluğuna göre seçildi: **"
+       << sonuclar[enIyi].ad << "**.\n\n## 2. Karışıklık matrisleri (satır = gerçek, sütun = tahmin)\n\n";
+    for (const auto& s : sonuclar)
+        md << "### " << s.ad << " — doğruluk " << rapor::yuzde(s.test) << "\n\n" << rapor::karisiklikMarkdown(s.km, adlar)
+           << "\n![" << s.ad << "](karisiklik/" << s.tur << ".png)\n\n";
+    md << "## 3. En iyi model (" << sonuclar[enIyi].ad << ") farklı öznitelik gruplarıyla\n\n"
+       << rapor::tabloMarkdown(ablBaslik, ablTablo) << "\n<details><summary>Karışıklık matrisleri</summary>\n\n"
+       << ablKm.str() << "</details>\n\n## 4. Yanlış sınıflandırılan resimler\n\n";
+    if (!montajYolu.empty()) md << "![Yanlış sınıflandırılanlar](yanlis_siniflandirilanlar.jpg)\n\n";
+    md << analiz.str();
+    const std::string mdYolu = (fs::path(cikti) / "sonuclar.md").string();
+    rapor::metinKaydet(mdYolu, md.str());
+    std::cout << "Tüm sonuçlar: " << mdYolu << '\n';
+    return 0;
+}
