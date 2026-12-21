@@ -1,0 +1,455 @@
+static void l1Normalize(Vektor& v) {
+    double t = 0.0;
+    for (float x : v) t += x;
+    if (t > 0.0)
+        for (float& x : v) x = static_cast<float>(x / t);
+}
+
+static void l2Normalize(Vektor& v) {
+    double t = 0.0;
+    for (float x : v) t += double(x) * x;
+    const double n = std::sqrt(t);
+    if (n > 1e-12)
+        for (float& x : v) x = static_cast<float>(x / n);
+}
+
+static bool tamsayiOku(const char* s, int& deger) {
+    char* son = nullptr;
+    errno = 0;
+    long v = std::strtol(s, &son, 10);
+    if (errno != 0 || son == s || *son != '\0') return false;
+    deger = static_cast<int>(v);
+    return true;
+}
+
+static bool vektorYaz(const std::string& yol, const Vektor& v, const std::string& aciklama) {
+    std::ofstream f(yol);
+    if (!f) return false;
+    f << "# " << aciklama << "\n" << v.size() << "\n" << std::setprecision(8);
+    for (size_t i = 0; i < v.size(); ++i)
+        f << v[i] << ((i + 1) % 8 == 0 || i + 1 == v.size() ? '\n' : ' ');
+    return static_cast<bool>(f);
+}
+
+
+
+
+static int gecisSayisi(int kod) {
+    int g = 0;
+    for (int i = 0; i < 8; ++i)
+        g += ((kod >> i) & 1) != ((kod >> ((i + 1) % 8)) & 1);
+    return g;
+}
+
+
+static std::array<int, 256> uniformTablosu() {
+    std::array<int, 256> t{};
+    int etiket = 0;
+    for (int k = 0; k < 256; ++k) t[k] = (gecisSayisi(k) <= 2) ? etiket++ : -1;
+    for (int& e : t)
+        if (e < 0) e = etiket;  // etiket == 58: tüm uniform olmayan kodlar
+    return t;
+}
+
+
+cv::Mat lbpGoruntusu(const cv::Mat& gri) {
+    CV_Assert(gri.type() == CV_8UC1 && gri.rows >= 3 && gri.cols >= 3);
+
+   
+    static const int dy[8] = {-1, -1, -1, 0, 1, 1, 1, 0};
+    static const int dx[8] = {-1, 0, 1, 1, 1, 0, -1, -1};
+
+    cv::Mat lbp(gri.rows - 2, gri.cols - 2, CV_8UC1);
+    for (int y = 1; y < gri.rows - 1; ++y) {
+        uchar* cikis = lbp.ptr<uchar>(y - 1);
+        for (int x = 1; x < gri.cols - 1; ++x) {
+            const uchar merkez = gri.at<uchar>(y, x);
+            int kod = 0;
+            for (int k = 0; k < 8; ++k)
+                kod |= (gri.at<uchar>(y + dy[k], x + dx[k]) >= merkez) << (7 - k);
+            cikis[x - 1] = static_cast<uchar>(kod);
+        }
+    }
+    return lbp;
+}
+
+
+Vektor lbpHistogrami(const cv::Mat& gri, bool uniform = true, int izgara = 1) {
+    static const std::array<int, 256> tablo = uniformTablosu();
+    const cv::Mat lbp = lbpGoruntusu(gri);
+    const int kutu = uniform ? 59 : 256;
+
+    Vektor v;
+    v.reserve(size_t(kutu) * izgara * izgara);
+    for (int gy = 0; gy < izgara; ++gy) {
+        for (int gx = 0; gx < izgara; ++gx) {
+            const int y0 = gy * lbp.rows / izgara, y1 = (gy + 1) * lbp.rows / izgara;
+            const int x0 = gx * lbp.cols / izgara, x1 = (gx + 1) * lbp.cols / izgara;
+            Vektor h(kutu, 0.0f);
+            for (int y = y0; y < y1; ++y) {
+                const uchar* s = lbp.ptr<uchar>(y);
+                for (int x = x0; x < x1; ++x) h[uniform ? tablo[s[x]] : s[x]] += 1.0f;
+            }
+            l1Normalize(h);
+            v.insert(v.end(), h.begin(), h.end());
+        }
+    }
+    return v;
+}
+
+
+
+struct HogParametre {
+    cv::Size pencere{64, 64};  
+    int hucre = 8;             
+    int blok = 2;              
+    int kutu = 9;              
+};
+
+Vektor hogVektoru(const cv::Mat& gri, const HogParametre& p = HogParametre()) {
+    CV_Assert(gri.type() == CV_8UC1);
+
+  
+    cv::Mat img;
+    cv::resize(gri, img, p.pencere, 0, 0, cv::INTER_LINEAR);
+    img.convertTo(img, CV_32F);
+
+  
+    float cekirdek[3] = {-1.0f, 0.0f, 1.0f};
+    const cv::Mat kx(1, 3, CV_32F, cekirdek);  
+    const cv::Mat ky(3, 1, CV_32F, cekirdek); 
+    cv::Mat gx, gy, buyukluk, aci;
+    cv::filter2D(img, gx, CV_32F, kx, cv::Point(-1, -1), 0, cv::BORDER_REPLICATE);
+    cv::filter2D(img, gy, CV_32F, ky, cv::Point(-1, -1), 0, cv::BORDER_REPLICATE);
+    cv::cartToPolar(gx, gy, buyukluk, aci, true); 
+
+  
+    const int hx = p.pencere.width / p.hucre;
+    const int hy = p.pencere.height / p.hucre;  
+    const float kutuGenislik = 180.0f / p.kutu; 
+    std::vector<float> hucreHist(size_t(hx) * hy * p.kutu, 0.0f);
+
+    for (int y = 0; y < hy * p.hucre; ++y) {
+        const float* m = buyukluk.ptr<float>(y);
+        const float* a = aci.ptr<float>(y);
+        for (int x = 0; x < hx * p.hucre; ++x) {
+            float yon = std::fmod(a[x], 180.0f);  
+            if (yon < 0) yon += 180.0f;
+
+           
+            const float konum = yon / kutuGenislik - 0.5f;
+            const int k0 = static_cast<int>(std::floor(konum));
+            const float w1 = konum - k0;  // 0° ve 180° komşudur (dairesel)
+            const int b1 = (k0 + 1) % p.kutu;
+
+            float* h = &hucreHist[((y / p.hucre) * hx + (x / p.hucre)) * p.kutu];
+            h[b0] += m[x] * (1.0f - w1);
+            h[b1] += m[x] * w1;
+        }
+    }
+
+  
+    Vektor v;
+    const int blokBoyut = p.blok * p.blok * p.kutu;
+    v.reserve(size_t(hx - p.blok + 1) * (hy - p.blok + 1) * blokBoyut);
+    for (int by = 0; by + p.blok <= hy; ++by) {
+        for (int bx = 0; bx + p.blok <= hx; ++bx) {
+            Vektor b;
+            b.reserve(blokBoyut);
+            for (int cy = 0; cy < p.blok; ++cy)
+                for (int cx = 0; cx < p.blok; ++cx) {
+                    const float* h = &hucreHist[((by + cy) * hx + (bx + cx)) * p.kutu];
+                    b.insert(b.end(), h, h + p.kutu);
+                }
+           
+            l2Normalize(b);
+            for (float& x : b) x = std::min(x, 0.2f);
+            l2Normalize(b);
+            v.insert(v.end(), b.begin(), b.end());
+        }
+    }
+    return v;
+}
+
+
+
+Vektor glcmOznitelikleri(const cv::Mat& gri, int seviye = 16) {
+    CV_Assert(gri.type() == CV_8UC1 && seviye >= 2 && seviye <= 256);
+    const int L = seviye;
+
+    cv::Mat q(gri.size(), CV_8UC1);
+    for (int y = 0; y < gri.rows; ++y)
+        for (int x = 0; x < gri.cols; ++x)
+            q.at<uchar>(y, x) = static_cast<uchar>(gri.at<uchar>(y, x) * L / 256);
+
+    const int ofset[4][2] = {{0, 1}, {-1, 1}, {-1, 0}, {-1, -1}};  // (dy, dx)
+    double kontrast = 0, asm_ = 0, homojenlik = 0, entropi = 0, korelasyon = 0;
+    int yonSayisi = 0;
+
+    for (const auto& o : ofset) {
+        std::vector<double> P(size_t(L) * L, 0.0);
+        double toplam = 0.0;
+        for (int y = 0; y < q.rows; ++y) {
+            const int y2 = y + o[0];
+            if (y2 < 0 || y2 >= q.rows) continue;
+            for (int x = 0; x < q.cols; ++x) {
+                const int x2 = x + o[1];
+                if (x2 < 0 || x2 >= q.cols) continue;
+                const int i = q.at<uchar>(y, x), j = q.at<uchar>(y2, x2);
+                P[i * L + j] += 1.0;
+                P[j * L + i] += 1.0; 
+                toplam += 2.0;
+            }
+        }
+        if (toplam == 0.0) continue; 
+        for (double& p : P) p /= toplam;
+
+      
+        double mu = 0.0, var = 0.0;
+        for (int i = 0; i < L; ++i)
+            for (int j = 0; j < L; ++j) mu += i * P[i * L + j];
+        for (int i = 0; i < L; ++i)
+            for (int j = 0; j < L; ++j) var += (i - mu) * (i - mu) * P[i * L + j];
+
+        double con = 0, a = 0, hom = 0, ent = 0, kor = 0;
+        for (int i = 0; i < L; ++i) {
+            for (int j = 0; j < L; ++j) {
+                const double p = P[i * L + j];
+                if (p == 0.0) continue;
+                const double d = i - j;
+                con += d * d * p;
+                a += p * p;
+                hom += p / (1.0 + d * d);
+                ent -= p * std::log2(p);
+                kor += (i - mu) * (j - mu) * p;
+            }
+        }
+        kor = (var > 1e-12) ? kor / var : 1.0;  // sabit bölge: tam korelasyonlu kabul edilir
+
+        kontrast += con; asm_ += a; homojenlik += hom; entropi += ent; korelasyon += kor;
+        ++yonSayisi;
+    }
+    if (yonSayisi == 0) return Vektor(5, 0.0f);
+
+    kontrast /= yonSayisi; asm_ /= yonSayisi; homojenlik /= yonSayisi;
+    entropi /= yonSayisi; korelasyon /= yonSayisi;
+
+    return {static_cast<float>(kontrast / double((L - 1) * (L - 1))),
+            static_cast<float>(asm_),
+            static_cast<float>(homojenlik),
+            static_cast<float>(entropi / std::log2(double(L) * L)),
+            static_cast<float>(korelasyon)};
+}
+
+
+
+Vektor huMomentleri(const cv::Mat& gri) {
+    CV_Assert(gri.type() == CV_8UC1);
+
+   
+    double m00 = 0, m10 = 0, m01 = 0;
+    for (int y = 0; y < gri.rows; ++y)
+        for (int x = 0; x < gri.cols; ++x) {
+            const double I = gri.at<uchar>(y, x);
+            m00 += I;
+            m10 += x * I;
+            m01 += y * I;
+        }
+    if (m00 == 0.0) return Vektor(7, 0.0f); 
+    const double xo = m10 / m00, yo = m01 / m00;
+
+   
+    double mu20 = 0, mu02 = 0, mu11 = 0, mu30 = 0, mu03 = 0, mu21 = 0, mu12 = 0;
+    for (int y = 0; y < gri.rows; ++y)
+        for (int x = 0; x < gri.cols; ++x) {
+            const double I = gri.at<uchar>(y, x);
+            const double dx = x - xo, dy = y - yo;
+            mu20 += dx * dx * I;      mu02 += dy * dy * I;      mu11 += dx * dy * I;
+            mu30 += dx * dx * dx * I; mu03 += dy * dy * dy * I;
+            mu21 += dx * dx * dy * I; mu12 += dx * dy * dy * I;
+        }
+
+
+    const double s2 = m00 * m00, s3 = std::pow(m00, 2.5);
+    const double n20 = mu20 / s2, n02 = mu02 / s2, n11 = mu11 / s2;
+    const double n30 = mu30 / s3, n03 = mu03 / s3, n21 = mu21 / s3, n12 = mu12 / s3;
+
+    
+    const double t0 = n30 + n12, t1 = n21 + n03;
+    const double q0 = n30 - 3 * n12, q1 = 3 * n21 - n03;
+    double hu[7];
+    hu[0] = n20 + n02;
+    hu[1] = (n20 - n02) * (n20 - n02) + 4 * n11 * n11;
+    hu[2] = q0 * q0 + q1 * q1;
+    hu[3] = t0 * t0 + t1 * t1;
+    hu[4] = q0 * t0 * (t0 * t0 - 3 * t1 * t1) + q1 * t1 * (3 * t0 * t0 - t1 * t1);
+    hu[5] = (n20 - n02) * (t0 * t0 - t1 * t1) + 4 * n11 * t0 * t1;
+    hu[6] = q1 * t0 * (t0 * t0 - 3 * t1 * t1) - q0 * t1 * (3 * t0 * t0 - t1 * t1);
+
+    Vektor v(7);
+    for (int i = 0; i < 7; ++i) {
+        const double a = std::abs(hu[i]);
+        v[i] = (a < 1e-30) ? 0.0f
+                           : static_cast<float>(-std::copysign(1.0, hu[i]) * std::log10(a));
+    }
+    return v;
+}
+
+
+
+Vektor renkMomentleri(const cv::Mat& roiBGR) {
+    CV_Assert(roiBGR.type() == CV_8UC3);
+    const double N = double(roiBGR.total());
+
+    double ort[3] = {0, 0, 0};
+    for (int y = 0; y < roiBGR.rows; ++y) {
+        const cv::Vec3b* s = roiBGR.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < roiBGR.cols; ++x)
+            for (int c = 0; c < 3; ++c) ort[c] += s[x][c];
+    }
+    for (double& o : ort) o /= N;
+
+    double m2[3] = {0, 0, 0}, m3[3] = {0, 0, 0};
+    for (int y = 0; y < roiBGR.rows; ++y) {
+        const cv::Vec3b* s = roiBGR.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < roiBGR.cols; ++x)
+            for (int c = 0; c < 3; ++c) {
+                const double d = s[x][c] - ort[c];
+                m2[c] += d * d;
+                m3[c] += d * d * d;
+            }
+    }
+
+    Vektor v;
+    for (int c = 0; c < 3; ++c) {
+        v.push_back(static_cast<float>(ort[c] / 255.0));
+        v.push_back(static_cast<float>(std::sqrt(m2[c] / N) / 255.0));
+        v.push_back(static_cast<float>(std::cbrt(m3[c] / N) / 255.0));
+    }
+    return v;
+}
+
+
+
+static void ozetYaz(const std::string& ad, const Vektor& v, size_t gosterilecek = 8) {
+    std::cout << std::left << std::setw(22) << ad << std::right << std::setw(6) << v.size()
+              << "   ";
+    for (size_t i = 0; i < std::min(gosterilecek, v.size()); ++i)
+        std::cout << std::setw(8) << v[i] << ' ';
+    if (v.size() > gosterilecek) std::cout << "...";
+    std::cout << "\n";
+}
+
+static void kullanim(const char* prog) {
+    std::cerr << "Kullanım: " << prog << " <resim> [x y w h] [-o önek] [-g gosterim.png]\n";
+}
+
+int main(int argc, char** argv) {
+    std::string resimYolu, onek = "roi", gosterim;
+    std::vector<int> roiSayilari;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-h" || a == "--help") { kullanim(argv[0]); return 0; }
+        if ((a == "-o" || a == "-g") && i + 1 >= argc) {
+            std::cerr << "Hata: " << a << " bir değer bekliyor.\n";
+            return 1;
+        }
+        if (a == "-o") onek = argv[++i];
+        else if (a == "-g") gosterim = argv[++i];
+        else if (resimYolu.empty()) resimYolu = a;
+        else {
+            int d;
+            if (!tamsayiOku(a.c_str(), d)) {
+                std::cerr << "Hata: ROI değeri tamsayı değil: " << a << "\n";
+                return 1;
+            }
+            roiSayilari.push_back(d);
+        }
+    }
+    if (resimYolu.empty() || !(roiSayilari.empty() || roiSayilari.size() == 4)) {
+        kullanim(argv[0]);
+        return 1;
+    }
+
+    cv::Mat resim = cv::imread(resimYolu, cv::IMREAD_COLOR);
+    if (resim.empty()) {
+        std::cerr << "Hata: resim okunamadı: " << resimYolu << "\n";
+        return 1;
+    }
+
+    cv::Rect istenen = roiSayilari.empty()
+        ? cv::Rect(resim.cols / 4, resim.rows / 4, resim.cols / 2, resim.rows / 2)
+        : cv::Rect(roiSayilari[0], roiSayilari[1], roiSayilari[2], roiSayilari[3]);
+    cv::Rect roi = istenen & cv::Rect(0, 0, resim.cols, resim.rows);
+    if (roi.width < 3 || roi.height < 3) {
+        std::cerr << "Hata: ROI resmin dışında ya da çok küçük (en az 3x3 olmalı). "
+                  << "Resim boyutu: " << resim.cols << "x" << resim.rows << "\n";
+        return 1;
+    }
+    if (roi != istenen) std::cerr << "Uyarı: ROI resim sınırlarına kırpıldı.\n";
+
+    const cv::Mat roiBGR = resim(roi);
+    cv::Mat roiGri;
+    cv::cvtColor(roiBGR, roiGri, cv::COLOR_BGR2GRAY);
+
+    // --- Öznitelikleri çıkar ---
+    const Vektor lbp = lbpHistogrami(roiGri, true, 1);
+    const Vektor hog = hogVektoru(roiGri);
+    const Vektor glcm = glcmOznitelikleri(roiGri);
+    const Vektor hu = huMomentleri(roiGri);
+    const Vektor renk = renkMomentleri(roiBGR);
+
+    
+    Vektor birlesik;
+    for (const Vektor* parca : {&lbp, &hog, &glcm, &hu, &renk}) {
+        Vektor kopya = *parca;
+        l2Normalize(kopya);
+        birlesik.insert(birlesik.end(), kopya.begin(), kopya.end());
+    }
+
+    // --- Ekrana yaz ---
+    std::cout << "Resim : " << resimYolu << " (" << resim.cols << "x" << resim.rows << ")\n"
+              << "ROI   : x=" << roi.x << " y=" << roi.y << " w=" << roi.width
+              << " h=" << roi.height << "\n\n"
+              << std::fixed << std::setprecision(4)
+              << std::left << std::setw(22) << "Öznitelik" << std::right << std::setw(6)
+              << "Boyut" << "   İlk değerler\n"
+              << std::string(100, '-') << "\n";
+    ozetYaz("LBP (uniform, 8,1)", lbp);
+    ozetYaz("HoG (64x64, 9 yön)", hog);
+    ozetYaz("GLCM / Haralick", glcm);
+    ozetYaz("Hu momentleri (log)", hu);
+    ozetYaz("Renk momentleri", renk, 9);
+    ozetYaz("Birleşik (L2 bloklu)", birlesik);
+
+    std::cout << "\nGLCM  : kontrast=" << glcm[0] << "  ASM=" << glcm[1]
+              << "  homojenlik=" << glcm[2] << "  entropi=" << glcm[3]
+              << "  korelasyon=" << glcm[4] << "\n";
+    std::cout << "Renk  : B(μ,σ,s)=(" << renk[0] << ", " << renk[1] << ", " << renk[2]
+              << ")  G=(" << renk[3] << ", " << renk[4] << ", " << renk[5]
+              << ")  R=(" << renk[6] << ", " << renk[7] << ", " << renk[8] << ")\n\n";
+
+    // --- Dosyalara yaz ---
+    const std::string roiMetni = " roi=" + std::to_string(roi.x) + "," + std::to_string(roi.y) +
+                                 "," + std::to_string(roi.width) + "," +
+                                 std::to_string(roi.height) + " resim=" + resimYolu;
+    const std::pair<std::string, const Vektor*> dosyalar[] = {
+        {"lbp", &lbp}, {"hog", &hog}, {"glcm", &glcm},
+        {"hu", &hu}, {"renkmoment", &renk}, {"birlesik", &birlesik}};
+    for (const auto& [ad, v] : dosyalar) {
+        const std::string yol = onek + "_" + ad + ".txt";
+        if (!vektorYaz(yol, *v, "odev2 " + ad + roiMetni)) {
+            std::cerr << "Hata: dosyaya yazılamadı: " << yol << "\n";
+            return 1;
+        }
+        std::cout << "Kaydedildi: " << yol << "\n";
+    }
+
+    if (!gosterim.empty()) {
+        cv::Mat cizim = resim.clone();
+        cv::rectangle(cizim, roi, cv::Scalar(0, 255, 0), 2);
+        if (cv::imwrite(gosterim, cizim)) std::cout << "ROI gösterimi: " << gosterim << "\n";
+    }
+    return 0;
+}
