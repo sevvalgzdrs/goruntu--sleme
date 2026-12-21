@@ -1,0 +1,191 @@
+static void l1Normalize(std::vector<float>& v) {
+    double toplam = 0.0;
+    for (float x : v) toplam += x;
+    if (toplam > 0.0)
+        for (float& x : v) x = static_cast<float>(x / toplam);
+}
+
+.
+static bool tamsayiOku(const char* s, int& deger) {
+    char* son = nullptr;
+    errno = 0;
+    long v = std::strtol(s, &son, 10);
+    if (errno != 0 || son == s || *son != '\0') return false;
+    deger = static_cast<int>(v);
+    return true;
+}
+
+
+static bool vektorYaz(const std::string& yol, const std::vector<float>& v,
+                      const std::string& aciklama) {
+    std::ofstream f(yol);
+    if (!f) return false;
+    f << "# " << aciklama << "\n" << v.size() << "\n" << std::setprecision(8);
+    for (size_t i = 0; i < v.size(); ++i)
+        f << v[i] << ((i + 1) % 8 == 0 || i + 1 == v.size() ? '\n' : ' ');
+    return static_cast<bool>(f);
+}
+
+
+std::vector<float> bgrHistogrami(const cv::Mat& roiBGR, int kutu) {
+    CV_Assert(roiBGR.type() == CV_8UC3 && kutu >= 1 && kutu <= 256);
+
+    std::vector<float> h(3 * kutu, 0.0f);
+    for (int y = 0; y < roiBGR.rows; ++y) {
+        const cv::Vec3b* satir = roiBGR.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < roiBGR.cols; ++x)
+            for (int c = 0; c < 3; ++c)
+                h[c * kutu + satir[x][c] * kutu / 256] += 1.0f;
+    }
+    l1Normalize(h); 
+    return h;
+}
+
+
+std::vector<float> hsvHistogrami(const cv::Mat& roiBGR, int hK, int sK, int vK) {
+    CV_Assert(roiBGR.type() == CV_8UC3 && hK >= 1 && sK >= 1 && vK >= 1);
+
+    cv::Mat hsv;
+    cv::cvtColor(roiBGR, hsv, cv::COLOR_BGR2HSV);
+
+    std::vector<float> h(hK * sK * vK, 0.0f);
+    for (int y = 0; y < hsv.rows; ++y) {
+        const cv::Vec3b* satir = hsv.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < hsv.cols; ++x) {
+            int hi = std::min(satir[x][0] * hK / 180, hK - 1);
+            int si = satir[x][1] * sK / 256;
+            int vi = satir[x][2] * vK / 256;
+            h[(hi * sK + si) * vK + vi] += 1.0f;
+        }
+    }
+    l1Normalize(h);
+    return h;
+}
+
+
+
+static void kullanim(const char* prog) {
+    std::cerr << "Kullanım: " << prog
+              << " <resim> [x y w h] [-u bgr|hsv] [-b kutu] [-o cikti.txt] [-g gosterim.png]\n";
+}
+
+int main(int argc, char** argv) {
+    std::string resimYolu, uzay = "bgr", cikti = "renk_vektoru.txt", gosterim;
+    int kutu = -1;  
+    std::vector<int> roiSayilari;
+
+    
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-h" || a == "--help") { kullanim(argv[0]); return 0; }
+        if ((a == "-u" || a == "-b" || a == "-o" || a == "-g") && i + 1 >= argc) {
+            std::cerr << "Hata: " << a << " bir değer bekliyor.\n";
+            return 1;
+        }
+        if (a == "-u") uzay = argv[++i];
+        else if (a == "-o") cikti = argv[++i];
+        else if (a == "-g") gosterim = argv[++i];
+        else if (a == "-b") {
+            if (!tamsayiOku(argv[++i], kutu) || kutu < 2 || kutu > 256) {
+                std::cerr << "Hata: kutu sayısı 2..256 arasında bir tamsayı olmalı.\n";
+                return 1;
+            }
+        } else if (resimYolu.empty()) resimYolu = a;
+        else {
+            int d;
+            if (!tamsayiOku(a.c_str(), d)) {
+                std::cerr << "Hata: ROI değeri tamsayı değil: " << a << "\n";
+                return 1;
+            }
+            roiSayilari.push_back(d);
+        }
+    }
+    if (resimYolu.empty() || !(roiSayilari.empty() || roiSayilari.size() == 4)) {
+        kullanim(argv[0]);
+        return 1;
+    }
+    if (uzay != "bgr" && uzay != "hsv") {
+        std::cerr << "Hata: renk uzayı 'bgr' veya 'hsv' olmalı.\n";
+        return 1;
+    }
+    if (kutu < 0) kutu = (uzay == "bgr") ? 16 : 8;
+
+    
+    cv::Mat resim = cv::imread(resimYolu, cv::IMREAD_COLOR); 
+    if (resim.empty()) {
+        std::cerr << "Hata: resim okunamadı: " << resimYolu << "\n";
+        return 1;
+    }
+
+  
+    cv::Rect istenen = roiSayilari.empty()
+        ? cv::Rect(resim.cols / 4, resim.rows / 4, resim.cols / 2, resim.rows / 2)
+        : cv::Rect(roiSayilari[0], roiSayilari[1], roiSayilari[2], roiSayilari[3]);
+    cv::Rect roi = istenen & cv::Rect(0, 0, resim.cols, resim.rows);
+    if (roi.area() == 0) {
+        std::cerr << "Hata: ROI resmin dışında ya da boş. Resim boyutu: "
+                  << resim.cols << "x" << resim.rows << "\n";
+        return 1;
+    }
+    if (roi != istenen)
+        std::cerr << "Uyarı: ROI resim sınırlarına kırpıldı.\n";
+
+    cv::Mat roiMat = resim(roi); 
+
+    
+    std::vector<float> vektor;
+    std::string aciklama;
+    if (uzay == "bgr") {
+        vektor = bgrHistogrami(roiMat, kutu);
+        aciklama = "odev1 renk histogrami uzay=bgr kutu=" + std::to_string(kutu);
+    } else {
+        int sv = std::max(2, kutu / 2);
+        vektor = hsvHistogrami(roiMat, kutu, sv, sv);
+        aciklama = "odev1 renk histogrami uzay=hsv kutu=" + std::to_string(kutu) + "x" +
+                   std::to_string(sv) + "x" + std::to_string(sv);
+    }
+    aciklama += " roi=" + std::to_string(roi.x) + "," + std::to_string(roi.y) + "," +
+                std::to_string(roi.width) + "," + std::to_string(roi.height) +
+                " resim=" + resimYolu;
+
+    double toplam = 0.0;
+    for (float x : vektor) toplam += x;
+
+    std::cout << "Resim        : " << resimYolu << " (" << resim.cols << "x" << resim.rows << ")\n"
+              << "ROI          : x=" << roi.x << " y=" << roi.y
+              << " w=" << roi.width << " h=" << roi.height
+              << " (" << roi.area() << " piksel)\n"
+              << "Renk uzayı   : " << uzay << "\n"
+              << "Vektör boyutu: " << vektor.size() << "\n"
+              << "Toplam (L1)  : " << std::fixed << std::setprecision(4) << toplam << "\n\n";
+
+    if (uzay == "bgr") {
+        const char* adlar[3] = {"B", "G", "R"};
+        for (int c = 0; c < 3; ++c) {
+            std::cout << adlar[c] << ": ";
+            for (int k = 0; k < kutu; ++k) std::cout << vektor[c * kutu + k] << ' ';
+            std::cout << "\n";
+        }
+    } else {
+        for (size_t i = 0; i < vektor.size(); ++i)
+            std::cout << vektor[i] << ((i + 1) % 16 == 0 ? '\n' : ' ');
+        std::cout << "\n";
+    }
+
+ 
+    if (!vektorYaz(cikti, vektor, aciklama)) {
+        std::cerr << "Hata: dosyaya yazılamadı: " << cikti << "\n";
+        return 1;
+    }
+    std::cout << "\nVektör kaydedildi: " << cikti << "\n";
+
+    if (!gosterim.empty()) {
+        cv::Mat cizim = resim.clone();
+        cv::rectangle(cizim, roi, cv::Scalar(0, 0, 255), 2);
+        if (cv::imwrite(gosterim, cizim))
+            std::cout << "ROI gösterimi kaydedildi: " << gosterim << "\n";
+        else
+            std::cerr << "Uyarı: gösterim resmi yazılamadı: " << gosterim << "\n";
+    }
+    return 0;
+}
