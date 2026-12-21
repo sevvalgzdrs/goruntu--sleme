@@ -1,0 +1,56 @@
+int main(int argc, char** argv) {
+    const std::string cikti = argDeger(argc, argv, "--cikti", "cikti");
+    const std::string modelKlasoru = (fs::path(cikti) / "modeller").string();
+    rapor::bolumBasligi("GÖREV 4 — SVM (doğrusal, RBF) ve RTrees eğitimi");
+
+    VeriKumesi v;
+    try {
+        v = veriKumesiOku((fs::path(cikti) / "oznitelikler.yml.gz").string(), /*testiYukle=*/false);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+    std::cout << "Eğitim: " << v.Xegitim.rows << " x " << v.Xegitim.cols << " (test kümesi bu programda yüklenmedi)\n";
+
+    rapor::Tablo tablo;
+    for (const std::string tur : {"svm_dogrusal", "svm_rbf", "rtrees"}) {
+        auto m = model::olustur(tur);
+        std::cout << "\n> " << m->gorunenAd() << " eğitiliyor..." << std::flush;
+        cv::TickMeter zaman;
+        zaman.start();
+        m->egit(v.Xegitim, v.yEgitim);
+        zaman.stop();
+        cv::Mat egitimTahmin = m->tahmin(v.Xegitim);
+        double egitimDog = rapor::dogruluk(v.yEgitim, egitimTahmin);
+        std::cout << " bitti (" << rapor::sayi(zaman.getTimeSec(), 3) << " sn)\n"
+                  << "  parametreler : " << m->parametreler() << '\n'
+                  << "  doğrulama    : " << rapor::yuzde(m->dogrulamaDogrulugu) << " (" << m->dogrulamaYontemi << ")\n";
+
+       
+        m->kaydet(modelKlasoru);
+        auto yuklenen = model::olustur(tur);
+        yuklenen->yukle(modelKlasoru);
+        cv::Mat yukTahmin = yuklenen->tahmin(v.Xegitim);
+        int ayni = cv::countNonZero(yukTahmin == egitimTahmin);
+        std::cout << "  kaydedildi   : " << m->modelYolu(modelKlasoru) << '\n'
+                  << "  yükleme testi: " << ayni << "/" << v.Xegitim.rows << " tahmin aynı "
+                  << (ayni == v.Xegitim.rows ? "✓" : "✗") << '\n';
+
+        tablo.push_back({m->gorunenAd(), m->parametreler(), rapor::yuzde(egitimDog), rapor::yuzde(m->dogrulamaDogrulugu),
+                         rapor::sayi(zaman.getTimeSec(), 3) + " sn", fs::path(m->modelYolu(modelKlasoru)).filename().string()});
+    }
+
+    rapor::bolumBasligi("Eğitim özeti (yalnız eğitim kümesi)");
+    std::vector<std::string> basliklar = {"Model", "Seçilen parametreler", "Eğitim doğr.", "Doğrulama (CV)", "Süre", "Dosya"};
+    rapor::tabloYazdir(basliklar, tablo);
+
+    std::ostringstream md;
+    md << "# Görev 4 — SVM ve RTrees eğitimi\n\n"
+       << "Yalnız eğitim kümesi kullanıldı (" << v.Xegitim.rows << " örnek, " << v.Xegitim.cols << " boyut). "
+       << "SVM parametreleri `trainAuto` (5-kat, katmanlı) ile seçildi.\n\n"
+       << rapor::tabloMarkdown(basliklar, tablo) << '\n';
+    const std::string mdYolu = (fs::path(cikti) / "gorev4_egitim_ozeti.md").string();
+    rapor::metinKaydet(mdYolu, md.str());
+    std::cout << "Rapor: " << mdYolu << '\n';
+    return 0;
+}
