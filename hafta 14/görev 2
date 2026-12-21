@@ -1,0 +1,105 @@
+static std::string tipAdi(int tip) {
+    switch (tip) {
+        case CV_32F: return "CV_32F";
+        case CV_32S: return "CV_32S";
+        case CV_64F: return "CV_64F";
+        case CV_8U: return "CV_8U";
+        default: return "tip=" + std::to_string(tip);
+    }
+}
+
+int main(int argc, char** argv) {
+    const std::string cikti = argDeger(argc, argv, "--cikti", "cikti");
+    rapor::bolumBasligi("GÖREV 2 — ROI, 128x128, renk + LBP + HoG öznitelikleri");
+
+    std::vector<Ornek> ornekler;
+    try {
+        ornekler = bolmeOku((fs::path(cikti) / "bolme.csv").string());
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+
+    VeriKumesi v;
+    int roiSayisi = 0, atlanan = 0;
+    std::map<int, std::vector<cv::Mat>> roiOrnekleri;  
+    cv::TickMeter zaman;
+    zaman.start();
+    for (const auto& o : ornekler) {
+        cv::Rect roi;
+        cv::Mat resim = roiYukle(o, &roi);
+        if (resim.empty()) {
+            std::cerr << "[uyarı] okunamadı, atlandı: " << o.resimYolu << '\n';
+            ++atlanan;
+            continue;
+        }
+        cv::Rect kutu;
+        roiSayisi += caltechKutuOku(o.notYolu, kutu);
+
+        cv::Mat f = oz::tumOznitelikler(resim, v.gruplar.empty() ? &v.gruplar : nullptr);
+        if (o.kume == "egitim") {
+            v.Xegitim.push_back(f);
+            v.yEgitim.push_back(o.etiket);
+            v.egitimOrnekleri.push_back(o);
+        } else {
+            v.Xtest.push_back(f);
+            v.yTest.push_back(o.etiket);
+            v.testOrnekleri.push_back(o);
+        }
+        if (o.kume == "egitim" && roiOrnekleri[o.etiket].size() < 6) {
+            cv::Mat k;
+            cv::resize(resim, k, cv::Size(RESIM_BOYUTU, RESIM_BOYUTU), 0, 0, cv::INTER_AREA);
+            roiOrnekleri[o.etiket].push_back(k);
+        }
+    }
+    zaman.stop();
+
+   
+    CV_Assert(v.Xegitim.type() == CV_32F && v.yEgitim.type() == CV_32S);
+    CV_Assert(v.Xtest.type() == CV_32F && v.yTest.type() == CV_32S);
+
+    std::cout << "İşlenen resim: " << (v.Xegitim.rows + v.Xtest.rows) << "  (atlanan: " << atlanan
+              << ", annotation kutusu kullanılan: " << roiSayisi << ")  süre: " << rapor::sayi(zaman.getTimeSec(), 3)
+              << " sn\n\n";
+
+    rapor::Tablo gt;
+    for (const auto& g : v.gruplar) {
+       
+        double n = cv::norm(v.Xegitim.row(0).colRange(g.bas, g.bit));
+        std::string aciklama = g.ad == "renk" ? "HSV 16x4x4 ortak histogram"
+                             : g.ad == "lbp"  ? "uniform LBP(8,1), 4x4 hücre x 59 bin"
+                                              : "16px hücre, 2x2 blok, 9 yön, L2-Hys";
+        gt.push_back({g.ad, "[" + std::to_string(g.bas) + ", " + std::to_string(g.bit) + ")", std::to_string(g.boyut()),
+                      rapor::sayi(n, 4), aciklama});
+    }
+    gt.push_back({"TOPLAM", "", std::to_string(v.Xegitim.cols), rapor::sayi(cv::norm(v.Xegitim.row(0)), 4), "uç uca"});
+    rapor::tabloYazdir({"Grup", "Sütunlar", "Boyut", "L2 normu (örnek)", "Açıklama"}, gt);
+
+    rapor::tabloYazdir({"Matris", "Satır x Sütun", "Tip"},
+                       {{"X_egitim", std::to_string(v.Xegitim.rows) + " x " + std::to_string(v.Xegitim.cols), tipAdi(v.Xegitim.type())},
+                        {"y_egitim", std::to_string(v.yEgitim.rows) + " x " + std::to_string(v.yEgitim.cols), tipAdi(v.yEgitim.type())},
+                        {"X_test", std::to_string(v.Xtest.rows) + " x " + std::to_string(v.Xtest.cols), tipAdi(v.Xtest.type())},
+                        {"y_test", std::to_string(v.yTest.rows) + " x " + std::to_string(v.yTest.cols), tipAdi(v.yTest.type())}});
+
+    const std::string yol = (fs::path(cikti) / "oznitelikler.yml.gz").string();
+    veriKumesiYaz(yol, v);
+    std::cout << "Öznitelik dosyası yazıldı: " << yol << '\n';
+
+    std::vector<cv::Mat> satirlar;
+    for (int c = 0; c < sinifSayisi(); ++c) {
+        auto karolar = roiOrnekleri[c];
+        while (karolar.size() < 6) karolar.push_back(cv::Mat(RESIM_BOYUTU, RESIM_BOYUTU, CV_8UC3, cv::Scalar::all(255)));
+        cv::Mat satir;
+        cv::hconcat(karolar, satir);
+        cv::Mat etiket(24, satir.cols, CV_8UC3, cv::Scalar::all(255));
+        cv::putText(etiket, sinifAdlari()[c], {6, 17}, cv::FONT_HERSHEY_SIMPLEX, 0.55, {0, 0, 0}, 1, cv::LINE_AA);
+        cv::vconcat(etiket, satir, satir);
+        satirlar.push_back(satir);
+    }
+    cv::Mat montaj;
+    cv::vconcat(satirlar, montaj);
+    const std::string montajYolu = (fs::path(cikti) / "roi_ornekleri.jpg").string();
+    cv::imwrite(montajYolu, montaj);
+    std::cout << "ROI örnekleri (128x128): " << montajYolu << '\n';
+    return 0;
+}
